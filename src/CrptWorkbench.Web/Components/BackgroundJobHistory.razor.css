@@ -1,0 +1,4 @@
+section { min-width: 0; }
+.job-history-table { max-width: 100%; overflow-x: auto; margin-top: 16px; }
+td { overflow-wrap: anywhere; }
+select { max-width: 100%; }

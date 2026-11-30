@@ -5,6 +5,8 @@ namespace CrptWorkbench.Domain;
 
 public sealed record CodeInfoItem(CisInfo? CisInfo = null, string? ErrorCode = null, string? ErrorMessage = null)
 {
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? OriginalCode { get; init; }
     public CodeDocumentHistory? DocumentHistory { get; init; }
 }
 

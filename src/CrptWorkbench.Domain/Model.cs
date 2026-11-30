@@ -37,6 +37,10 @@ public sealed class CrptIntegrationOptions
 {
     public const string SectionName = "Crpt";
     public const string ProductionTrueApiBaseUrl = "https://markirovka.crpt.ru/api/v3/true-api";
+    public const string SandboxTrueApiBaseUrl = "https://markirovka.sandbox.crptech.ru/api/v3/true-api";
+
+    public static bool IsApprovedTrueApiBaseUrl(string url) =>
+        url.TrimEnd('/') is ProductionTrueApiBaseUrl or SandboxTrueApiBaseUrl;
     public const string ProductionNationalCatalogBaseUrl = "https://апи.национальный-каталог.рф";
 
     public CrptIntegrationMode Mode { get; set; } = CrptIntegrationMode.Mock;
@@ -114,6 +118,7 @@ public sealed class PackageDocument
     public string ProductGroup { get; set; } = string.Empty;
     public string Action { get; set; } = string.Empty;
     public string PackageCode { get; set; } = string.Empty;
+    public int PackageCount { get; set; } = 1;
     public int ItemCount { get; set; }
     public string DocumentHash { get; set; } = string.Empty;
     public string State { get; set; } = "Prepared";

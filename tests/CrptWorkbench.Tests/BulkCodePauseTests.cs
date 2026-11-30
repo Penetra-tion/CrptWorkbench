@@ -236,12 +236,18 @@ public sealed class BulkCodePauseTests
         var job = await fixture.Service.UploadAsync(DemoProfile, "rolling.txt", bytes.Length, source, ct);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var fifth = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var firstEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var client = new FakeClient
         {
             RequestGate = async (request, token) =>
             {
                 var first = JsonSerializer.Deserialize<string[]>(request.Body!)![0];
-                if (first == Code(1)) await release.Task.WaitAsync(token);
+                if (first == Code(1))
+                {
+                    firstEntered.TrySetResult();
+                    await release.Task.WaitAsync(token);
+                }
+                else await firstEntered.Task.WaitAsync(token);
                 if (first == Code(4001)) fifth.TrySetResult();
             }
         };
@@ -374,7 +380,13 @@ public sealed class BulkCodePauseTests
         public async Task<IntegrationExchange> ExecuteAsync(IntegrationRequest request, CancellationToken cancellationToken = default)
         {
             var active = Interlocked.Increment(ref _active);
-            if (active > _peak) _peak = active;
+            var peak = Volatile.Read(ref _peak);
+            while (active > peak)
+            {
+                var observed = Interlocked.CompareExchange(ref _peak, active, peak);
+                if (observed == peak) break;
+                peak = observed;
+            }
             try
             {
                 Requests.Add(request);

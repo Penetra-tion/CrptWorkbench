@@ -1,0 +1,11 @@
+<div class="@CssClass">
+    <button type="button" class="disclosure-toggle" aria-expanded="@(_open ? "true" : "false")" @onclick="() => _open = !_open">@Heading</button>
+    @if (_open) { @ChildContent }
+</div>
+
+@code {
+    [Parameter] public string? CssClass { get; set; }
+    [Parameter, EditorRequired] public RenderFragment Heading { get; set; } = default!;
+    [Parameter, EditorRequired] public RenderFragment ChildContent { get; set; } = default!;
+    private bool _open;
+}

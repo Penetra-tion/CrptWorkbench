@@ -7,7 +7,8 @@ using CrptWorkbench.Domain;
 
 namespace CrptWorkbench.Application;
 
-internal sealed record PackageDocumentDraft(string PackageCode, int ItemCount, string Json, IReadOnlySet<string>? Codes = null);
+internal sealed record PackageDocumentDraft(string PackageCode, int ItemCount, string Json,
+    IReadOnlySet<string>? Codes = null, int PackageCount = 1);
 
 public sealed class PackageDocumentService(
     IPackageDocumentRepository repository,
@@ -53,7 +54,7 @@ public sealed class PackageDocumentService(
             var record = new PackageDocument
             {
                 ProfileId = profile.Id, ProductGroup = group, OperationKind = kind, Action = action, PackageType = packageType,
-                PackageCode = draft.PackageCode, ItemCount = draft.ItemCount,
+                PackageCode = draft.PackageCode, PackageCount = draft.PackageCount, ItemCount = draft.ItemCount,
                 DocumentHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(draft.Json))),
                 Mode = client.BaseAddress.Host.EndsWith(".mock.invalid", StringComparison.OrdinalIgnoreCase)
                     ? CrptIntegrationMode.Mock : CrptIntegrationMode.Production,

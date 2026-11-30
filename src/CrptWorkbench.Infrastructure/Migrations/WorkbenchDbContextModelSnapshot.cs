@@ -164,6 +164,7 @@ partial class WorkbenchDbContextModelSnapshot : ModelSnapshot
             b.Property<int>("Mode").HasColumnType("INTEGER");
             b.Property<long?>("NextCheckAtUnixMs").HasColumnType("INTEGER");
             b.Property<string>("PackageCode").IsRequired().HasMaxLength(74).HasColumnType("TEXT");
+            b.Property<int>("PackageCount").ValueGeneratedOnAdd().HasColumnType("INTEGER").HasDefaultValue(1);
             b.Property<int>("PollCount").HasColumnType("INTEGER");
             b.Property<string>("ProductGroup").IsRequired().HasMaxLength(32).HasColumnType("TEXT");
             b.Property<Guid>("ProfileId").HasColumnType("TEXT");

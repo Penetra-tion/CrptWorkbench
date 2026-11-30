@@ -138,14 +138,17 @@ public sealed class ProductionTrueApiTests
         Assert.Contains(responseSecret, responseBody);
     }
 
-    [Fact]
-    public async Task TokenProviderTreatsTokensAsOpaqueCachesAndCoalescesRefresh()
+    [Theory]
+    [InlineData(CrptIntegrationOptions.ProductionTrueApiBaseUrl)]
+    [InlineData(CrptIntegrationOptions.SandboxTrueApiBaseUrl)]
+    public async Task TokenProviderTreatsTokensAsOpaqueCachesAndCoalescesRefresh(string baseUrl)
     {
         var time = new MutableTimeProvider(new DateTimeOffset(2026, 9, 15, 0, 0, 0, TimeSpan.Zero));
         var signer = new FakeSignatureService();
         var signInCount = 0;
         var handler = new DelegateHandler(async request =>
         {
+            Assert.Equal(new Uri(baseUrl).Host, request.RequestUri!.Host);
             Assert.Equal("corr-1", request.Headers.GetValues("X-Correlation-Id").Single());
             if (request.RequestUri!.AbsolutePath.EndsWith("/auth/key", StringComparison.Ordinal))
                 return Json(HttpStatusCode.OK, "{\"uuid\":\"challenge-id\",\"data\":\"sign-exactly-this\"}");
@@ -158,7 +161,10 @@ public sealed class ProductionTrueApiTests
             var token = Interlocked.Increment(ref signInCount) == 1 ? "header.payload.signature" : "c7c99992-40f8-41e1-b8a5-130d78bc35b3";
             return Json(HttpStatusCode.OK, JsonSerializer.Serialize(new { token }));
         });
-        var provider = CreateTokenProvider(handler, signer, time);
+        using var guard = new ProductionTrueApiNetworkGuardHandler(baseUrl) { InnerHandler = handler };
+        var options = ProductionOptions();
+        options.TrueApiBaseUrl = baseUrl;
+        var provider = new TrueApiTokenProvider(new StaticHttpClientFactory(guard, baseUrl), signer, Options.Create(options), time);
 
         var firstBatch = await Task.WhenAll(Enumerable.Range(0, 12)
             .Select(_ => provider.GetTokenAsync(Authentication, "corr-1", TestContext.Current.CancellationToken)));
@@ -202,6 +208,45 @@ public sealed class ProductionTrueApiTests
         Assert.Equal(new[] { "Bearer token-1", "Bearer token-2" }, authorizations);
         Assert.False(exchange.ResponseHeaders.ContainsKey("X-CRPT-Workbench-Mock"));
         Assert.True(exchange.Duration > TimeSpan.Zero);
+    }
+
+    [Fact]
+    public async Task ConfiguredSandboxClientUsesTheSandboxForCodeAndDocumentRequests()
+    {
+        const string sandbox = "https://markirovka.sandbox.crptech.ru";
+        var options = ProductionOptions();
+        options.TrueApiBaseUrl = sandbox + "/api/v3/true-api";
+        var requests = new List<string>();
+        using var guard = new ProductionTrueApiNetworkGuardHandler(options.TrueApiBaseUrl)
+        {
+            InnerHandler = new DelegateHandler(request =>
+            {
+                requests.Add(request.RequestUri!.AbsoluteUri);
+                return Task.FromResult(Json(HttpStatusCode.OK, "[]"));
+            })
+        };
+        var client = new RealTrueApiClient(new StaticHttpClientFactory(guard, options.TrueApiBaseUrl),
+            new RotatingTokenProvider(), Options.Create(options));
+        var cancellationToken = TestContext.Current.CancellationToken;
+        var codes = new IntegrationRequest("true-api.code-info", "POST", options.TrueApiBaseUrl + "/cises/info",
+            new Dictionary<string, string>(), "[]", "sandbox-test", Authentication);
+        await client.ExecuteAsync(codes, cancellationToken);
+        await client.ExecuteAsync(codes with { Url = options.TrueApiBaseUrl + "/cises/history?cis=010460000000000021DEMO000000001", Body = null }, cancellationToken);
+        await client.ExecuteAsync(codes with { OperationId = "true-api.document-status", Method = "GET",
+            Url = "doc/demo-success/info?body=false&content=false", Body = null }, cancellationToken);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => client.ExecuteAsync(codes with
+        {
+            Url = CrptIntegrationOptions.ProductionTrueApiBaseUrl + "/cises/info"
+        }, cancellationToken));
+        using var invoker = new HttpMessageInvoker(guard, disposeHandler: false);
+        using var productionRequest = new HttpRequestMessage(HttpMethod.Get, CrptIntegrationOptions.ProductionTrueApiBaseUrl + "/auth/key");
+        await Assert.ThrowsAsync<InvalidOperationException>(() => invoker.SendAsync(productionRequest, cancellationToken));
+        Assert.Equal(new[]
+        {
+            options.TrueApiBaseUrl + "/cises/info",
+            options.TrueApiBaseUrl + "/cises/history?cis=010460000000000021DEMO000000001",
+            sandbox + "/api/v4/true-api/doc/demo-success/info?body=false&content=false"
+        }, requests);
     }
 
     [Fact]
@@ -340,11 +385,12 @@ public sealed class ProductionTrueApiTests
         Content = new StringContent(body, Encoding.UTF8, "application/json")
     };
 
-    private sealed class StaticHttpClientFactory(HttpMessageHandler handler) : IHttpClientFactory
+    private sealed class StaticHttpClientFactory(HttpMessageHandler handler,
+        string baseUrl = CrptIntegrationOptions.ProductionTrueApiBaseUrl) : IHttpClientFactory
     {
         public HttpClient CreateClient(string name) => new(handler, disposeHandler: false)
         {
-            BaseAddress = new Uri(CrptIntegrationOptions.ProductionTrueApiBaseUrl.TrimEnd('/') + "/")
+            BaseAddress = new Uri(baseUrl.TrimEnd('/') + "/")
         };
     }
 

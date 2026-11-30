@@ -11,6 +11,10 @@
                 <div><a class="aggregation-code" href="@($"/console?code={Uri.EscapeDataString(node.Code)}")">@node.Code</a>
                     <div class="muted">@AggregationTreeJobs.TypeLabel(node.PackageType) · @CodeInfoResults.StatusLabel(node.Status) · Вложений: @node.ChildCount</div>
                     @if (node.Requested) { <small>Исходный код</small> }
+                    @if (node.OriginalCode is { } originalCode)
+                    {
+                        <small class="muted">Найден после добавления 01/21 · Исходный SGTIN: <code>@originalCode</code></small>
+                    }
                     @if (node.Error is not null) { <p class="error-text">@node.Error</p> }
                     else if (!node.Valid) { <small class="muted">Путь не подтверждён</small> }
                 </div>

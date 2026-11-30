@@ -1,10 +1,12 @@
-@inject IJSRuntime JavaScript
-@implements IDisposable
+@inject TreeResultDownloads Downloads
+@inject WorkbenchContext Workbench
+@inject CrptIntegrationOptions Integration
+@inject NavigationManager Navigation
 
 <div class="aggregation-result">
     <div class="panel-title">
         <div><h2>Дерево агрегации</h2><p class="muted">@Result.Nodes.Count кодов · @(Result.IncludeSiblings ? "все доступные ветви" : "вложения введённого кода и его родители")</p></div>
-        <button type="button" class="button ghost" disabled="@(!_canExport || _downloading || !_fullTree && _selectedTypes.Count == 0)" @onclick="DownloadAsync">@(_downloading ? "Подготовка…" : "Скачать агрегацию TXT")</button>
+        <button type="button" class="button ghost" disabled="@(!_canExport || !_fullTree && _selectedTypes.Count == 0)" @onclick="Download">Скачать агрегацию TXT</button>
     </div>
     <fieldset><legend>Состав TXT</legend>
         <label><input type="radio" name="legacy-aggregation-export" checked="@_fullTree" @onchange="() => _fullTree = true" />Полное дерево</label>
@@ -57,8 +59,7 @@
     private ICollection<IncrementalAggregationRow> _rows = new List<IncrementalAggregationRow>();
     private IncrementalAggregationRows? _rowBuilder;
     private readonly Dictionary<string, int> _childLimits = new(StringComparer.Ordinal);
-    private readonly CancellationTokenSource _lifetime = new();
-    private bool _canExport, _downloading, _fullTree = true;
+    private bool _canExport, _fullTree = true;
     private string[] _types = [];
     private readonly HashSet<string> _selectedTypes = new(StringComparer.Ordinal);
     private void SelectType(string type, bool selected) { if (selected) _selectedTypes.Add(type); else _selectedTypes.Remove(type); }
@@ -109,22 +110,18 @@
         null or "" => "Тип неизвестен", _ => type
     };
     private static string CodeUrl(string code) => "/console?code=" + Uri.EscapeDataString(code);
-    private async Task DownloadAsync()
+    private void Download()
     {
-        if (!_canExport || _downloading) return;
-        _downloading = true;
-        _downloadError = null;
-        try
+        if (!_canExport || Workbench.ProfileId is not { } profileId) return;
+        var options = new AggregationExportOptions(_fullTree, _selectedTypes.ToArray());
+        if (!Result.ExportPaths(options).Any())
         {
-            var options = new AggregationExportOptions(_fullTree, _selectedTypes.ToArray());
-            if (!Result.ExportPaths(options).Any()) { _downloadError = "Подтверждённых путей для выбранных типов нет."; return; }
-            using var stream = Result.OpenTxtStream(options, _lifetime.Token);
-            using var reference = new DotNetStreamReference(stream);
-            await JavaScript.InvokeVoidAsync("crptWorkbench.downloadStream", _lifetime.Token, "aggregation.txt", reference);
+            _downloadError = "Нет подтверждённых ветвей для выбранных типов упаковок.";
+            return;
         }
-        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested) { }
-        catch (JSException) { _downloadError = "Не удалось скачать TXT. Повторите скачивание."; }
-        finally { _downloading = false; }
+
+        _downloadError = null;
+        var ticket = Downloads.Issue(new(profileId, Integration.Mode, Result, options));
+        Navigation.NavigateTo($"/aggregation-result-download?ticket={ticket}", forceLoad: true);
     }
-    public void Dispose() { _lifetime.Cancel(); _lifetime.Dispose(); }
 }

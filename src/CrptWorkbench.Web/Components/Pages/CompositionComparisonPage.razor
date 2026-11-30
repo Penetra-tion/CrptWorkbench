@@ -1,0 +1,277 @@
+@page "/composition-comparison"
+@implements IAsyncDisposable
+@inject CompositionJobs Jobs
+@inject CompositionDownloads Downloads
+@inject WorkbenchContext Workbench
+@inject IOptions<CrptIntegrationOptions> Integration
+@inject IJSRuntime JavaScript
+
+<PageTitle>Сверка состава БД ↔ ЧЗ — CRPT Workbench</PageTitle>
+<div class="page-heading"><h1>Сверка состава БД ↔ ЧЗ</h1></div>
+@if (Integration.Value.Mode == CrptIntegrationMode.Mock)
+{
+    <p class="notice">Mock использует демонстрационные данные. Для примера введите <code>000000000000000201</code>.</p>
+}
+@if (_error is not null) { <p class="notice error" role="alert">@_error</p> }
+
+@if (_scope is null)
+{
+    <p class="empty">@(_ready ? "Выберите профиль для сверки." : "Подготовка сверки…")</p>
+}
+else if (_status is null)
+{
+    <section class="panel" @key="_scope">
+        <label for="@_textId">Коды единиц и упаковок</label>
+        <textarea id="@_textId" rows="7" disabled="@_busy" spellcheck="false" placeholder="По одному коду на строку"></textarea>
+        <p class="muted">До 10 000 кодов. При загрузке TXT UTF-8 используется список из файла.</p>
+        <div class="actions">
+            <button type="button" class="button primary" disabled="@_busy" @onclick="StartTextAsync">Сверить состав</button>
+            <label class="composition-upload">Сверить из TXT
+                <InputFile OnChange="StartFileAsync" accept=".txt,text/plain" disabled="@_busy" />
+            </label>
+        </div>
+    </section>
+}
+else
+{
+    <section class="panel">
+        <h2>@StateLabel(_status.State)</h2>
+        <p>Входных кодов: @_status.Inputs. Проверено вложений: @_status.CheckedContents.</p>
+        @if (IsRunning)
+        {
+            <p role="status">@_status.Progress</p>
+            <progress aria-label="Сверка состава"></progress>
+            <button type="button" class="button ghost" @onclick="Cancel">Отменить сверку</button>
+        }
+        else
+        {
+            <p class="muted">Результат доступен 24 часа или до перезапуска сервера.</p>
+            <button type="button" class="button ghost" @onclick="Clear">Очистить сверку</button>
+        }
+        @if (_status.Error is not null) { <p class="error-text" role="alert">@_status.Error</p> }
+    </section>
+}
+
+@if (_report is not null && _scope is not null && _status is not null)
+{
+    <section class="panel">
+        <div class="actions">
+            <label>Результат проверки
+                <select @onchange="FilterChanged" value="@_filter?.ToString()">
+                    <option value="">Все результаты</option>
+                    @foreach (var value in Enum.GetValues<CompositionStatus>())
+                    {
+                        <option value="@value">@CompositionComparison.Label(value)</option>
+                    }
+                </select>
+            </label>
+            <a class="button ghost" href="@Downloads.Url(_scope, _status.Id)" download>Скачать полный CSV</a>
+        </div>
+        @if (_filtered.Count == 0) { <p class="empty">В этой группе нет результатов.</p> }
+        @foreach (var item in _filtered.Take(_visibleRoots))
+        {
+            var root = item.Root;
+            <article class="composition-root" @key="item.Index">
+                <button type="button" class="button ghost composition-toggle" aria-expanded="@(_selected == item.Index ? "true" : "false")"
+                        @onclick="() => ToggleDetail(item.Index, root)">
+                    <code>@root.Input</code> · @CompositionComparison.Label(root.Status)
+                </button>
+                @if (_selected == item.Index)
+                {
+                    <div class="composition-paths">
+                        <div><strong>Цепочка TraceX</strong><p>@PathText(root.TracePath)</p></div>
+                        <div><strong>Цепочка ЧЗ</strong><p>@PathText(root.TrueApiPath)</p></div>
+                    </div>
+                    <div class="table-wrap">
+                        <table>
+                            <thead><tr><th>Код</th><th>TraceX</th><th>ЧЗ</th><th>Результат</th></tr></thead>
+                            <tbody>
+                                @foreach (var row in _details.Take(_visibleRows))
+                                {
+                                    <tr>
+                                        <td><code>@row.Code</code></td>
+                                        <td><code>@(row.TraceCode ?? "—")</code><br />Родитель: <code>@(row.TraceParent ?? "—")</code></td>
+                                        <td><code>@(row.TrueApiCode ?? "—")</code><br />Родитель: <code>@(row.TrueApiParent ?? "—")</code></td>
+                                        <td>@CompositionComparison.Label(row.Status) @row.Diagnostic</td>
+                                    </tr>
+                                }
+                            </tbody>
+                        </table>
+                    </div>
+                    <ShowMore VisibleCount="@Math.Min(_visibleRows, _details.Count)" TotalCount="@_details.Count"
+                              HasMore="@(_visibleRows < _details.Count)" OnMore="MoreRows" />
+                }
+            </article>
+        }
+        <ShowMore VisibleCount="@Math.Min(_visibleRoots, _filtered.Count)" TotalCount="@_filtered.Count"
+                  HasMore="@(_visibleRoots < _filtered.Count)" OnMore="MoreRoots" />
+    </section>
+}
+
+@code {
+    private readonly string _textId = $"composition-{Guid.NewGuid():N}";
+    private readonly CancellationTokenSource _lifetime = new();
+    private ComparisonScope? _scope;
+    private CompositionJobStatus? _status;
+    private CompositionReport? _report;
+    private IReadOnlyList<(CompositionRoot Root, int Index)> _filtered = [];
+    private IReadOnlyList<CompositionRow> _details = [];
+    private CompositionStatus? _filter;
+    private string? _error;
+    private int _version, _visibleRows = 100, _visibleRoots = 100;
+    private int? _selected;
+    private Task? _poll;
+    private bool _ready, _busy, _disposed;
+    private bool IsRunning => _status?.State is CompositionJobState.Queued or CompositionJobState.Running;
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!firstRender) return;
+        Workbench.ProfileChanged += ProfileChanged;
+        await RefreshScopeAsync();
+        if (!_disposed) _poll = PollAsync();
+    }
+
+    private async Task RefreshScopeAsync()
+    {
+        var version = ++_version;
+        var profile = Workbench.ProfileId;
+        _scope = null;
+        _status = null;
+        _report = null;
+        _busy = false;
+        _error = null;
+        ApplyFilter();
+        try
+        {
+            // Share the existing copied-tab detection with temporary list comparison.
+            if (profile is { } id)
+            {
+                var session = await JavaScript.InvokeAsync<BrowserSession>("crptWorkbench.comparisonSession.read",
+                    _lifetime.Token, "composition");
+                if (_disposed || version != _version) return;
+                _scope = new(id, Integration.Value.Mode, session.TabId);
+                RefreshStatus();
+            }
+        }
+        catch (JSDisconnectedException) { }
+        catch (OperationCanceledException) { }
+        if (_disposed || version != _version) return;
+        _ready = true;
+        StateHasChanged();
+    }
+
+    private void ProfileChanged(object? sender, Guid? id) => _ = InvokeAsync(RefreshScopeAsync);
+
+    private Task StartTextAsync() => StartAsync(async (scope, ct) =>
+    {
+        await using var reference = await JavaScript.InvokeAsync<IJSStreamReference>("crptWorkbench.readText", ct, _textId);
+        await using var stream = await reference.OpenReadStreamAsync(CompositionComparison.MaxBytes, ct);
+        return await Jobs.StartAsync(scope, stream, ct);
+    });
+
+    private Task StartFileAsync(InputFileChangeEventArgs args) => StartAsync(async (scope, ct) =>
+    {
+        await using var stream = args.File.OpenReadStream(CompositionComparison.MaxBytes, ct);
+        return await Jobs.StartAsync(scope, stream, ct);
+    });
+
+    private async Task StartAsync(Func<ComparisonScope, CancellationToken, Task<CompositionJobStatus>> start)
+    {
+        if (_scope is not { } scope || _busy) return;
+        var version = _version;
+        _busy = true;
+        _error = null;
+        try
+        {
+            var status = await start(scope, _lifetime.Token);
+            if (!_disposed && version == _version) _status = status;
+        }
+        catch (InvalidDataException error) { if (version == _version) _error = error.Message; }
+        catch (InvalidOperationException error) { if (version == _version) _error = error.Message; }
+        catch (System.Text.DecoderFallbackException) { if (version == _version) _error = "Файл должен быть в кодировке UTF-8."; }
+        catch (IOException) { if (version == _version) _error = "Проверьте размер и доступность файла. Предел — 2 МиБ."; }
+        catch (JSDisconnectedException) { }
+        catch (OperationCanceledException) { }
+        finally { if (version == _version) _busy = false; }
+    }
+
+    private async Task PollAsync()
+    {
+        try
+        {
+            using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1));
+            while (await timer.WaitForNextTickAsync(_lifetime.Token))
+                await InvokeAsync(() => { if (!_disposed && !_busy && RefreshStatus()) StateHasChanged(); });
+        }
+        catch (OperationCanceledException) { }
+    }
+
+    private bool RefreshStatus()
+    {
+        if (_scope is not { } scope) return false;
+        var current = Jobs.Get(scope);
+        if (current == _status) return false;
+        _status = current;
+        _report = current?.State == CompositionJobState.Completed ? Jobs.Read(scope, current.Id) : null;
+        ApplyFilter();
+        return true;
+    }
+
+    private void Cancel()
+    {
+        if (_scope is { } scope && _status is { } status) Jobs.Cancel(scope, status.Id);
+        RefreshStatus();
+    }
+
+    private void Clear()
+    {
+        if (_scope is { } scope && _status is { } status) Jobs.Clear(scope, status.Id);
+        RefreshStatus();
+    }
+
+    private void FilterChanged(ChangeEventArgs args)
+    {
+        _filter = Enum.TryParse<CompositionStatus>(args.Value?.ToString(), out var filter) ? filter : null;
+        ApplyFilter();
+    }
+
+    private void ApplyFilter()
+    {
+        _visibleRoots = 100;
+        _selected = null;
+        _details = [];
+        _filtered = _report?.Roots.Select((root, index) => (Root: root, Index: index))
+            .Where(item => _filter is null || item.Root.Rows.Any(row => row.Status == _filter)).ToArray() ?? [];
+    }
+
+    private void ToggleDetail(int index, CompositionRoot root)
+    {
+        _selected = _selected == index ? null : index;
+        _visibleRows = 100;
+        _details = _selected is null ? [] : _filter is null ? root.Rows : root.Rows.Where(row => row.Status == _filter).ToArray();
+    }
+
+    private void MoreRows() => _visibleRows += 100;
+    private void MoreRoots() => _visibleRoots += 100;
+    private static string PathText(IReadOnlyList<string> path) => path.Count == 0 ? "—" : string.Join(" → ", path);
+    private static string StateLabel(CompositionJobState state) => state switch
+    {
+        CompositionJobState.Completed => "Сверка завершена",
+        CompositionJobState.Canceled => "Сверка отменена",
+        CompositionJobState.Failed => "Сверка прервана",
+        CompositionJobState.Queued => "Сверка в очереди",
+        _ => "Сверка выполняется"
+    };
+
+    public async ValueTask DisposeAsync()
+    {
+        _disposed = true;
+        Workbench.ProfileChanged -= ProfileChanged;
+        await _lifetime.CancelAsync();
+        if (_poll is not null) await _poll;
+        _lifetime.Dispose();
+    }
+
+    private sealed record BrowserSession(string TabId);
+}

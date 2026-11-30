@@ -49,7 +49,7 @@ public sealed class TrueApiCodeInfoHandler(ITrueApiClient client) : IApiOperatio
         var stopwatch = Stopwatch.StartNew();
         var baseUrl = client.BaseAddress.AbsoluteUri.TrimEnd('/');
         var authentication = new IntegrationAuthenticationContext(context.Profile.Id, context.Profile.Inn, context.Profile.CertificateThumbprint);
-        var infoExchange = await client.ExecuteAsync(new IntegrationRequest(OperationId, "POST", $"{baseUrl}/cises/info",
+        var infoExchange = await CodeInfoLookup.ExecuteAsync(client, new IntegrationRequest(OperationId, "POST", $"{baseUrl}/cises/info",
             new Dictionary<string, string>
             {
                 ["Accept"] = "application/json",
@@ -62,7 +62,7 @@ public sealed class TrueApiCodeInfoHandler(ITrueApiClient client) : IApiOperatio
         if (parsed is null || !input.LoadDocuments) return infoExchange;
 
         var exchanges = new ConcurrentQueue<IntegrationExchange>();
-        exchanges.Enqueue(infoExchange);
+        foreach (var exchange in infoExchange.Exchanges ?? [infoExchange]) exchanges.Enqueue(exchange);
         var keys = parsed.Items.Where(CodeInfoResults.IsFound)
             .Select(item => (Code: item.CisInfo?.Cis ?? item.CisInfo?.RequestedCis, Group: item.CisInfo?.ProductGroup))
             .Where(key => !string.IsNullOrEmpty(key.Code)).Distinct().ToArray();

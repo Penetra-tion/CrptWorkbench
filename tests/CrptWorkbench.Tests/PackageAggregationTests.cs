@@ -138,9 +138,6 @@ public sealed class PackageAggregationTests
     }
 
     [Theory]
-    [InlineData("BOX")]
-    [InlineData("GROUP")]
-    [InlineData("AUTO")]
     [InlineData("SET")]
     public async Task EachPackageHasExactSignedContractAndItsOwnGuid(string packageType)
     {
@@ -282,25 +279,63 @@ public sealed class PackageAggregationTests
         Assert.Equal(400, log.StatusCode);
     }
 
-    [Fact]
-    public async Task IndependentDocumentsOverlapAndRetainInputOrder()
+    [Theory]
+    [InlineData("BOX", 1000)]
+    [InlineData("GROUP", 2)]
+    [InlineData("AUTO", 2)]
+    public async Task PackagesAreSignedAndSubmittedTogetherWithOneGuid(string packageType, int packageCount)
     {
-        var fixture = new Fixture(mock: true);
-        var entered = 0;
-        var both = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        fixture.Client.OnExecuteAsync = async () =>
+        var fixture = new Fixture();
+        var rows = Enumerable.Range(1, packageCount)
+            .SelectMany(package => Enumerable.Range(1, 5).Select(item => new TransformationRow(
+                (package - 1) * 5 + item, $"0460000000000{package:D4}{item}", $"00000000000000{package:D4}")))
+            .ToArray();
+
+        var document = Assert.Single(await fixture.Service.SubmitAsync(fixture.Profile.Id, "milk", packageType,
+            rows, TestContext.Current.CancellationToken));
+
+        Assert.Equal(rows.Length, document.ItemCount);
+        Assert.Equal(packageCount, document.PackageCount);
+        Assert.Empty(document.PackageCode);
+        Assert.True(Guid.TryParse(document.DocumentId, out _));
+        Assert.Equal("Tracking", document.State);
+        Assert.Equal(["Prepared", "Sending", "Tracking"], fixture.Repository.States);
+        var request = Assert.Single(fixture.Client.Requests);
+        Assert.Equal("lk/documents/create?pg=milk", request.Url);
+        using var envelope = JsonDocument.Parse(request.Body!);
+        Assert.Equal("AGGREGATION_DOCUMENT", envelope.RootElement.GetProperty("type").GetString());
+        var bytes = Convert.FromBase64String(envelope.RootElement.GetProperty("product_document").GetString()!);
+        Assert.Equal(Encoding.UTF8.GetBytes(Assert.Single(fixture.Signer.Signed)), bytes);
+        using var payload = JsonDocument.Parse(bytes);
+        Assert.Equal(fixture.Profile.Inn, payload.RootElement.GetProperty("participantId").GetString());
+        var units = payload.RootElement.GetProperty("aggregationUnits");
+        Assert.Equal(packageCount, units.GetArrayLength());
+        for (var i = 0; i < packageCount; i++)
         {
-            if (Interlocked.Increment(ref entered) == 2) both.SetResult();
-            await both.Task.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
-        };
-        var records = await fixture.Submit([new(1, Item, Parent), new(2, SecondItem, SecondParent)]);
-        Assert.Equal(2, entered);
-        Assert.Equal([Parent, SecondParent], records.Select(x => x.PackageCode));
-        Assert.All(records, record => Assert.Equal("Tracking", record.State));
+            Assert.Equal(rows[i * 5].Package, units[i].GetProperty("unitSerialNumber").GetString());
+            Assert.Equal("AGGREGATION", units[i].GetProperty("aggregationType").GetString());
+            Assert.Equal(rows.Skip(i * 5).Take(5).Select(row => row.Item),
+                units[i].GetProperty("sntins").EnumerateArray().Select(code => code.GetString()));
+        }
     }
 
     [Fact]
-    public async Task FirstFailureStopsRemainingIndependentDocuments()
+    public async Task DocumentLimitCountsPackageCodesAndBlocksSubmissionBeforeSigning()
+    {
+        var fixture = new Fixture();
+        var rows = Enumerable.Range(1, 29_999)
+            .Select(i => new TransformationRow(i, $"0460000000000{i:D5}", Parent)).ToList();
+        var atLimit = string.Join('\n', rows.Select(row => $"{row.Item}\t{row.Package}"));
+        Assert.Empty(PackageAggregationService.Parse(atLimit).Errors);
+
+        rows[0] = rows[0] with { Package = SecondParent };
+        var error = await Assert.ThrowsAsync<ArgumentException>(() => fixture.Submit(rows));
+        Assert.Contains("30 000", error.Message);
+        fixture.AssertNoSideEffects();
+    }
+
+    [Fact]
+    public async Task RejectedPackageDocumentIsRecordedOnce()
     {
         var fixture = new Fixture(mock: true);
         fixture.Client.Status = 400;
@@ -414,12 +449,10 @@ public sealed class PackageAggregationTests
         public string? ResponseBody { get; set; }
         public Exception? Failure { get; set; }
         public Action? BeforeReturning { get; set; }
-        public Func<Task>? OnExecuteAsync { get; set; }
         public async Task<IntegrationExchange> ExecuteAsync(IntegrationRequest request, CancellationToken cancellationToken = default)
         {
             if (request.BeforeDispatchAsync is not null) await request.BeforeDispatchAsync(cancellationToken);
             lock (Requests) Requests.Add(request);
-            if (OnExecuteAsync is not null) await OnExecuteAsync();
             if (Failure is not null) throw Failure;
             var headers = new Dictionary<string, string>(request.Headers) { ["Authorization"] = "Bearer auth-secret" };
             var exchange = new IntegrationExchange(Status, request.Method, request.Url, headers, request.Body,

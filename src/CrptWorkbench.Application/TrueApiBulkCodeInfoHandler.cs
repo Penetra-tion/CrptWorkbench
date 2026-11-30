@@ -63,30 +63,15 @@ public sealed class TrueApiBulkCodeInfoHandler(ITrueApiClient client) : IApiOper
             new Dictionary<string, string> { ["Accept"] = "application/json", ["Content-Type"] = "application/json",
                 ["X-Correlation-Id"] = context.CorrelationId }, JsonSerializer.Serialize(codes, JsonOptions), context.CorrelationId,
             new(context.Profile.Id, context.Profile.Inn, context.Profile.CertificateThumbprint));
-        for (var attempt = 0; attempt < 3; attempt++)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            var exchange = await client.ExecuteAsync(request, cancellationToken);
-            exchanges.Add(exchange);
-            if (exchange.StatusCode == 429 && attempt < 2)
-            {
-                await ApiReadRetry.WaitAsync(exchange.ResponseHeaders, attempt, cancellationToken);
-                continue;
-            }
-            if (exchange.StatusCode is not (>= 200 and < 300) and not 404)
-                return new(null, exchanges, exchange.StatusCode, $"Партия кодов завершилась ошибкой HTTP {exchange.StatusCode}.");
-            var parsed = CodeInfoResults.Parse(exchange.ResponseBody);
-            if (parsed is null) return new(null, exchanges, 502, "ЧЗ вернул неполный или некорректный ответ по партии кодов.");
-            var positions = codes.Select((code, index) => (code, index)).GroupBy(x => x.code, StringComparer.Ordinal)
-                .ToDictionary(x => x.Key, x => x.First().index, StringComparer.Ordinal);
-            if (parsed.Items.Any(x => x.CisInfo?.RequestedCis is not { } code || !positions.ContainsKey(code)) ||
-                codes.Any(code => !parsed.Items.Any(x => x.CisInfo?.RequestedCis == code)))
-                return new(null, exchanges, 502, "ЧЗ вернул неполный или некорректный ответ по партии кодов.");
-            var ordered = parsed.Items.Select((item, index) => (item, index))
-                .OrderBy(x => positions[x.item.CisInfo!.RequestedCis!]).ThenBy(x => x.index).Select(x => x.item).ToArray();
-            return new(ordered, exchanges, 200, null);
-        }
-        throw new UnreachableException();
+        var exchange = await CodeInfoLookup.ExecuteAsync(client, request, cancellationToken, retryInitialRateLimit: true);
+        exchanges.AddRange(exchange.Exchanges ?? [exchange]);
+        if (exchange.StatusCode is not (>= 200 and < 300) and not 404)
+            return new(null, exchanges, exchange.StatusCode, $"Партия кодов завершилась ошибкой HTTP {exchange.StatusCode}.");
+        var parsed = CodeInfoResults.Parse(exchange.ResponseBody);
+        var ordered = parsed is null ? null : CodeInfoLookup.OrderItems(codes, parsed);
+        return ordered is null
+            ? new(null, exchanges, 502, "ЧЗ вернул неполный или некорректный ответ по партии кодов.")
+            : new(ordered, exchanges, 200, null);
     }
 
     private sealed record BatchResult(CodeInfoItem[]? Items, IReadOnlyList<IntegrationExchange> Exchanges, int StatusCode, string? Error);

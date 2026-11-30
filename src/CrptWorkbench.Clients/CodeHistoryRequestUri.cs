@@ -4,18 +4,15 @@ namespace CrptWorkbench.Clients;
 
 internal static class CodeHistoryRequestUri
 {
-    private const string Prefix = CrptIntegrationOptions.ProductionTrueApiBaseUrl + "/cises/history?cis=";
-
-    public static bool IsAllowed(string url)
+    public static bool IsAllowed(string url, string baseAddress)
     {
-        if (!url.StartsWith(Prefix, StringComparison.Ordinal)) return false;
-        var encoded = url[Prefix.Length..];
+        var prefix = baseAddress + "cises/history?cis=";
+        if (!url.StartsWith(prefix, StringComparison.Ordinal)) return false;
+        var encoded = url[prefix.Length..];
         if (encoded.Length == 0 || encoded.Contains('#')) return false;
         var code = Uri.UnescapeDataString(encoded);
         return code.Length is >= 18 and <= 74 && !code.Any(char.IsControl) &&
             !MarkingCodeFormat.HasBracketedApplicationIdentifiers(code) &&
             Uri.EscapeDataString(code) == encoded;
     }
-
-    public static bool IsAllowed(Uri uri) => IsAllowed(uri.AbsoluteUri);
 }

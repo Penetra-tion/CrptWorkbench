@@ -1,0 +1,4 @@
+nav.view-switch { flex-wrap: wrap; gap: 4px; }
+nav.view-switch a { padding: 9px 14px; border-radius: 7px; color: var(--muted); text-decoration: none; }
+nav.view-switch a:hover { color: var(--heading); background: var(--accent-soft); }
+nav.view-switch a.active { background: var(--surface-2); color: var(--heading); box-shadow: 0 3px 12px rgba(0,0,0,.08); }

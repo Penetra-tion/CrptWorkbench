@@ -109,13 +109,15 @@ public sealed class MockTrueApiClient : ITrueApiClient
             var creation = PackageCreationRequest.Validate(request);
             using var document = JsonDocument.Parse(creation.Document);
             var correction = creation.Type == "CIS_INFORMATION_CHANGE";
-            var package = correction ? null : creation.Type is "AGGREGATION_DOCUMENT" or "SETS_AGGREGATION"
-                ? document.RootElement.GetProperty("aggregationUnits")[0].GetProperty("unitSerialNumber").GetString()
-                : document.RootElement.GetProperty("uitu").GetString();
             // Fixed marker + type/group/error metadata survive client and process recreation.
             // An 18-digit package code of all nines is the documented mock rejection example.
+            const string rejectedPackage = "999999999999999999";
+            var rejected = !correction && (creation.Type is "AGGREGATION_DOCUMENT" or "SETS_AGGREGATION"
+                ? document.RootElement.GetProperty("aggregationUnits").EnumerateArray()
+                    .Any(unit => unit.GetProperty("unitSerialNumber").GetString() == rejectedPackage)
+                : document.RootElement.GetProperty("uitu").GetString() == rejectedPackage);
             var groupMarker = correction ? CodeCorrectionRules.Groups.Single(x => x.Code == creation.Group).Id : Array.IndexOf(PackageCreationRequest.Groups, creation.Group);
-            var marker = $"c0de{(correction ? 4 : creation.Type == "SETS_AGGREGATION" ? 3 : creation.Type == "AGGREGATION_DOCUMENT" ? 1 : 2):x1}{groupMarker:x2}{(package == "999999999999999999" ? 1 : 0):x1}";
+            var marker = $"c0de{(correction ? 4 : creation.Type == "SETS_AGGREGATION" ? 3 : creation.Type == "AGGREGATION_DOCUMENT" ? 1 : 2):x1}{groupMarker:x2}{(rejected ? 1 : 0):x1}";
             var id = marker + Guid.NewGuid().ToString()[8..];
             return MockExchangeFactory.ExecuteAsync(ApiSystem.TrueApi, request with { Url = $"https://production.trueapi.mock.invalid/api/v3/true-api/{request.Url}" },
                 cancellationToken, JsonSerializer.Serialize(id, JsonOptions), 201);
@@ -368,6 +370,10 @@ public sealed class MockTrueApiClient : ITrueApiClient
             CertDocRequirementDetails = retired
                 ? new() { NotRequiredReason = "Для демонстрационного товара документ не требуется", IsRequired = true }
                 : null,
+            AdditionalFields = retired ? null : new()
+            {
+                ["vsd"] = JsonSerializer.SerializeToElement(MockMercuryClient.ExampleUid)
+            },
             Parent = Group
         });
     }

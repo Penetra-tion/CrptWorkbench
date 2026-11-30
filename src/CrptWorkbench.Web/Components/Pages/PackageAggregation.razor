@@ -5,17 +5,19 @@
 @inject PackageDocumentTracker DocumentTracker
 @inject FavoriteProductGroupService FavoriteGroups
 @inject WorkbenchContext Workbench
+@inject SessionJobPages SessionJobs
 @inject IJSRuntime JavaScript
 @inject IOptions<CrptIntegrationOptions> IntegrationOptions
 
 <PageTitle>Формирование упаковок — CRPT Workbench</PageTitle>
+<JobSessionNotice FromHistory="@(RequestedJob is not null)" />
 <a class="operations-back" href="/operations"><span aria-hidden="true">←</span><span>Все операции</span></a>
 <div class="page-heading"><div><span class="eyebrow">Операции</span><h1>Формирование упаковок</h1></div></div>
 
 <div class="package-page">
 <section class="panel form-section">
     <div class="panel-title"><h2>Подготовка</h2></div>
-    <p class="muted">В каждой строке укажите код вложения и код упаковки через пробел или табуляцию. Одна упаковка создаёт один документ.</p>
+    <p class="muted">В каждой строке укажите код вложения и код упаковки через пробел или табуляцию.</p>
     <div class="form-grid">
         <label class="checkbox-field"><input type="checkbox" @bind="_createSet" @bind:after="SetModeChanged" disabled="@_busy" /> Набор (КИН)</label>
         <div class="product-group-field">
@@ -39,15 +41,15 @@
         <p class="notice">Состав КИН должен соответствовать карточке набора в Национальном каталоге. Вложения — единицы товара, для одежды также комплекты. Статусы, принадлежность и состав проверяет Честный ЗНАК.</p>
     }
     @if (!_createSet) { <p class="muted">КИТУ или КИГУ определяется в Честном ЗНАКе по коду упаковки. Для КИГУ состав должен соответствовать Национальному каталогу.</p> }
-    <p class="muted">TXT в UTF-8. Ограничения на число строк нет. Сначала сформируйте нижний уровень упаковок и дождитесь успешной обработки, затем формируйте следующий.</p>
+    <p class="muted">TXT в UTF-8. Сначала сформируйте нижний уровень упаковок и дождитесь успешной обработки, затем формируйте следующий.</p>
     <label class="package-text-label" for="package-text-input">Вставьте список кодов</label>
     <p class="muted package-input-help">Подойдёт текст из блокнота или две колонки из Excel. Разделяйте коды пробелом или табуляцией, каждую пару начинайте с новой строки.</p>
     @if (IntegrationOptions.Value.Mode == CrptIntegrationMode.Mock)
     {
         <details class="mock-example"><summary>Тестовые данные для Mock</summary><p class="muted">Для обычной упаковки выберите молочную продукцию. Для набора отметьте «Набор (КИН)» и используйте код набора во второй колонке.</p><pre>@(_createSet ? "010460000000000021DEMO000000001 0204600000000000371" : "010460000000000021DEMO000000001 000000000000000001")</pre></details>
     }
-    <FileTextInput ZoneId="package-file-drop" FileId="package-file-input" Disabled="@_busy" OnFileChange="ReadFileAsync">
-        <textarea id="package-text-input" rows="7" disabled="@_busy" spellcheck="false" placeholder="Код вложения    Код упаковки"></textarea>
+    <FileTextInput ZoneId="package-file-drop" FileId="package-file-input" Disabled="@(_busy || _dropModule is null)" OnFileChange="ReadFileAsync">
+        <textarea id="package-text-input" rows="7" disabled="@(_busy || _dropModule is null)" spellcheck="false" placeholder="Код вложения    Код упаковки"></textarea>
     </FileTextInput>
     <TraceXSqlImport Columns="2" MaxBytes="9223372036854775807" Disabled="@_busy" OnApply="ApplyTraceXAsync" />
     <div class="actions"><button type="button" class="button ghost" @onclick="PreviewAsync" disabled="@_busy">Проверить строки</button></div>
@@ -57,24 +59,27 @@
 @if (_preview is not null)
 {
     <section class="panel">
-        <h2>Предпросмотр: @_preview.Rows.Count вложений, @_preview.PackageCount упаковок</h2>
+        <h2>Предпросмотр: @_preview.Rows.Count вложений, @_previewPackages.Length упаковок</h2>
         @if (_preview.Errors.Count > 0) { <div class="notice error" role="alert"><IncrementalList Items="_preview.Errors" ResetKey="_preview" Context="error"><p>@error</p></IncrementalList></div> }
         @if (_preview.Rows.Count > 0)
         {
-            <p class="muted">Будет отправлено документов: @_preview.PackageCount. Раскройте упаковку, чтобы проверить состав.</p>
+            @if (_preview.Errors.Count == 0)
+            {
+                <p class="muted">Документов к отправке — @(_createSet ? _previewPackages.Length : 1). Раскройте упаковку, чтобы проверить состав.</p>
+            }
             <div class="package-compositions">
-                @foreach (var package in _preview.Rows.GroupBy(x => x.Package, StringComparer.Ordinal).Take(_visiblePackages))
+                @foreach (var package in _previewPackages.Take(_visiblePackages))
                 {
-                    <details class="package-composition" @key="package.Key">
-                        <summary><code>@package.Key</code><span>@package.Count() вложений</span></summary>
+                    <LazyDisclosure CssClass="package-composition" @key="package">
+                        <Heading><code>@package.Key</code><span>@package.Count() вложений</span></Heading><ChildContent>
                         <div class="table-wrap"><table><thead><tr><th>Строка</th><th>Код вложения</th></tr></thead><tbody>
                             @foreach (var row in package.Take(_visibleItems.GetValueOrDefault(package.Key, 100))) { <tr><td>@row.Line</td><td><code>@row.Item</code></td></tr> }
                         </tbody></table></div>
                         <ShowMore VisibleCount="Math.Min(_visibleItems.GetValueOrDefault(package.Key, 100), package.Count())" TotalCount="package.Count()" HasMore="@(_visibleItems.GetValueOrDefault(package.Key, 100) < package.Count())" OnMore="() => ShowMoreItems(package.Key)" />
-                    </details>
+                    </ChildContent></LazyDisclosure>
                 }
             </div>
-            <ShowMore VisibleCount="Math.Min(_visiblePackages, _preview.PackageCount)" TotalCount="_preview.PackageCount" HasMore="@(_visiblePackages < _preview.PackageCount)" OnMore="() => _visiblePackages += 100" />
+            <ShowMore VisibleCount="Math.Min(_visiblePackages, _previewPackages.Length)" TotalCount="_previewPackages.Length" HasMore="@(_visiblePackages < _previewPackages.Length)" OnMore="() => _visiblePackages += 100" />
         }
         <div class="actions submit-actions">
             <button type="button" class="button primary" @onclick="SubmitAsync" disabled="@(_busy || _preview.Errors.Count > 0 || _preview.Rows.Count == 0 || Workbench.ProfileId is null)">@(_busy ? "Отправляем…" : "Подписать и отправить")</button>
@@ -89,10 +94,14 @@
     else if (_documents.Count == 0) { <p class="muted">Документов пока нет.</p> }
     else
     {
-        <div class="table-wrap"><table><thead><tr><th>Упаковка</th><th>GUID</th><th>Состояние</th><th>Последняя проверка</th><th>Следующая проверка</th><th></th></tr></thead><tbody>
+        <div class="table-wrap"><table><thead><tr><th>Упаковки</th><th>GUID</th><th>Состояние</th><th>Последняя проверка</th><th>Следующая проверка</th><th></th></tr></thead><tbody>
             @foreach (var doc in _documents)
             {
-                <tr><td><code>@doc.PackageCode</code><br /><small>@doc.ItemCount вложений · @(doc.PackageType switch { "SET" => "КИН", "GROUP" => "КИГУ", "BOX" => "КИТУ", _ => "КИТУ / КИГУ" }) · @(doc.Mode == CrptIntegrationMode.Production ? "PRODUCTION" : "MOCK")</small></td>
+                <tr><td>
+                    @if (doc.PackageCount > 1) { <span>Упаковок в документе — @doc.PackageCount</span> }
+                    else { <code>@doc.PackageCode</code> }
+                    <br /><small>@doc.ItemCount вложений · @(doc.PackageType switch { "SET" => "КИН", "GROUP" => "КИГУ", "BOX" => "КИТУ", _ => "КИТУ / КИГУ" }) · @(doc.Mode == CrptIntegrationMode.Production ? "PRODUCTION" : "MOCK")</small>
+                </td>
                     <td><code>@(doc.DocumentId ?? "—")</code></td>
                     <td>@StateLabel(doc)@if (!string.IsNullOrWhiteSpace(doc.RemoteStatus)) { <br /><small>@DocumentStatusResults.Status(doc.RemoteStatus)</small> }@if (!string.IsNullOrWhiteSpace(doc.Error)) { <br /><small class="error-text">@doc.Error</small> }</td>
                     <td>@Date(doc.LastCheckedAtUnixMs)</td>
@@ -107,6 +116,11 @@
 </div>
 
 @code {
+    [SupplyParameterFromQuery(Name = "job")] public Guid? RequestedJob { get; set; }
+    protected override async Task OnParametersSetAsync()
+    {
+        if (SessionJobs.IsReady) await RefreshDocumentsAsync();
+    }
     private const string FavoriteGroupsOnlyStorageKey = "crpt-workbench-package-aggregation-favorite-groups-only";
 
     private static readonly (string Code, string Name)[] Groups =
@@ -125,6 +139,7 @@
     ];
     private bool _createSet;
     private int _visiblePackages = 100;
+    private IGrouping<string, TransformationRow>[] _previewPackages = [];
     private readonly Dictionary<string, int> _visibleItems = new(StringComparer.Ordinal);
     private DotNetObjectReference<PackageAggregation>? _inputReference;
     private IEnumerable<(string Code, string Name)> SupportedGroups => Groups.Where(x => !_createSet || PackageSetRules.SupportsGroup(x.Code));
@@ -154,6 +169,7 @@
     protected override async Task OnAfterRenderAsync(bool firstRender)
     {
         if (!firstRender) return;
+        await SessionJobs.InitializeAsync();
         _favoriteGroupsOnly = await JavaScript.InvokeAsync<bool>("crptWorkbench.getLocalFlag", FavoriteGroupsOnlyStorageKey);
         _dropModule = await JavaScript.InvokeAsync<IJSObjectReference>("import", "./js/package-drop.js");
         _inputReference = DotNetObjectReference.Create(this);
@@ -168,7 +184,7 @@
         _contextVersion++; ++_documentLoadVersion; _loadingDocuments = false;
         _text = string.Empty;
         if (_dropModule is not null) await _dropModule.InvokeVoidAsync("setText", "package-text-input", "");
-        _preview = null;
+        _preview = null; _previewPackages = [];
         _previewProfileId = null;
         _message = null;
         _documents = []; _documentCursor = null; _documentTotal = null;
@@ -178,10 +194,10 @@
         if (!_disposed) StateHasChanged();
     });
     [JSInvokable]
-    public Task TextChanged() => InvokeAsync(() => { _preview = null; _message = null; StateHasChanged(); });
+    public Task TextChanged() => InvokeAsync(() => { _preview = null; _previewPackages = []; _message = null; StateHasChanged(); });
     private void SetModeChanged()
     {
-        _preview = null;
+        _preview = null; _previewPackages = [];
         _message = null;
         if (!VisibleGroups.Any()) _favoriteGroupsOnly = false;
         if (!VisibleGroups.Any(x => x.Code == _group)) _group = VisibleGroups.FirstOrDefault().Code ?? SupportedGroups.First().Code;
@@ -203,7 +219,7 @@
             Preview();
         }
         catch (OperationCanceledException) when (_disposed) { }
-        catch (Exception) { if (!_disposed && version == _contextVersion) { _preview = null; _message = "Не удалось прочитать список кодов. Повторите проверку."; } }
+        catch (Exception) { if (!_disposed && version == _contextVersion) { _preview = null; _previewPackages = []; _message = "Не удалось прочитать список кодов. Повторите проверку."; } }
         finally { _busy = false; }
     }
     private void ChangeGroup(ChangeEventArgs e) => _group = e.Value?.ToString() ?? _group;
@@ -269,7 +285,7 @@
         if (_busy) return;
         var version = _contextVersion;
         _busy = true;
-        _preview = null;
+        _preview = null; _previewPackages = [];
         try
         {
             await using var stream = e.File.OpenReadStream(long.MaxValue);
@@ -281,7 +297,7 @@
             Preview();
         }
         catch (OperationCanceledException) when (_disposed) { }
-        catch (Exception) { if (version == _contextVersion) { _message = "Не удалось прочитать TXT. Нужен текстовый файл в UTF-8."; _preview = null; } }
+        catch (Exception) { if (version == _contextVersion) { _message = "Не удалось прочитать TXT. Нужен текстовый файл в UTF-8."; _preview = null; _previewPackages = []; } }
         finally { _busy = false; }
     }
     private async Task ApplyTraceXAsync((string Text, bool Append) import)
@@ -297,9 +313,17 @@
         }
         _text = string.IsNullOrWhiteSpace(existing) ? import.Text : existing.TrimEnd() + "\n" + import.Text;
         await _dropModule.InvokeVoidAsync("setText", "package-text-input", _text);
-        _preview = null; _previewProfileId = null; _message = "Загружено строк из TraceX.";
+        _preview = null; _previewPackages = []; _previewProfileId = null; _message = "Загружено строк из TraceX.";
     }
-    private void Preview() { _visiblePackages = 100; _visibleItems.Clear(); _preview = PackageAggregationService.Parse(_text, _createSet); _previewProfileId = Workbench.ProfileId; _message = _preview.Errors.Count == 0 ? "Строки проверены. Можно отправлять документы." : "Исправьте ошибки в файле или поле ввода."; }
+    private void Preview()
+    {
+        _visiblePackages = 100;
+        _visibleItems.Clear();
+        _preview = PackageAggregationService.Parse(_text, _createSet);
+        _previewPackages = _preview.Rows.GroupBy(x => x.Package, StringComparer.Ordinal).ToArray();
+        _previewProfileId = Workbench.ProfileId;
+        _message = _preview.Errors.Count == 0 ? "Строки проверены. Можно отправлять документы." : "Исправьте ошибки в файле или поле ввода.";
+    }
     private async Task SubmitAsync()
     {
         if (_busy || _preview is null || _preview.Errors.Count > 0 || _preview.Rows.Count == 0 || Workbench.ProfileId is not { } profileId || _previewProfileId != profileId) return;
@@ -309,9 +333,10 @@
         {
             ++_documentLoadVersion; _loadingDocuments = false; _documents = []; _documentCursor = null; _documentTotal = null;
             var sent = await Aggregations.SubmitAsync(profileId, _group, _createSet ? "SET" : "AUTO", _preview.Rows, _refreshCancellation.Token);
+            await SessionJobs.RememberAsync(profileId, BackgroundJobKind.PackageAggregation, sent.Select(x => x.Id).ToArray());
             if (_disposed || version != _contextVersion) return;
-            _message = $"Создано заданий: {sent.Count}. Статусы обновляются автоматически.";
-            _preview = null;
+            _message = $"Документов в журнале — {sent.Count}. Статусы обновляются автоматически.";
+            _preview = null; _previewPackages = [];
             _documents = []; _documentCursor = null; _documentTotal = null;
             await LoadAsync();
         }
@@ -347,7 +372,9 @@
             }
             else
             {
-                var page = await Aggregations.ListPageAsync(id, append ? _documentCursor : null, _refreshCancellation.Token);
+                var page = await SessionJobs.ListAsync(id, BackgroundJobKind.PackageAggregation, append ? _documentCursor : null,
+                    (ids, ct) => Aggregations.GetManyAsync(id, ids, ct), x => x.Id, _refreshCancellation.Token,
+                    RequestedJob, x => x.Mode == IntegrationOptions.Value.Mode);
                 if (!_disposed && context == _contextVersion && load == _documentLoadVersion)
                 {
                     _documents = append ? _documents.Concat(page.Items).DistinctBy(x => x.Id).ToArray() : page.Items;

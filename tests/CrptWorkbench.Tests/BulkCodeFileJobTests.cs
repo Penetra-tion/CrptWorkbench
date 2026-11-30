@@ -14,6 +14,80 @@ namespace CrptWorkbench.Tests;
 public sealed class BulkCodeFileJobTests
 {
     [Fact]
+    public async Task SgtinFallbackPersistsCanonicalCodesOriginalsAndDuplicateCounts()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var ct = TestContext.Current.CancellationToken;
+        const string raw = "046000000000005ABCDE";
+        const string full = "0104600000000000215ABCDE";
+        var payload = Encoding.UTF8.GetBytes(raw + "\u001D91CRYPTO\n" + full + "\n" + raw);
+        await using var source = new MemoryStream(payload);
+        var job = await fixture.Service.UploadAsync(DemoProfile, "sgtin.txt", payload.Length, source, ct);
+        var client = new SgtinClient(raw);
+        await fixture.Processor(client).ProcessNextAsync(ct);
+        var completed = (await fixture.Service.GetAsync(DemoProfile, job.Id, ct))!;
+        Assert.Equal("Completed", completed.State);
+        Assert.Equal(3, completed.CodesCompleted);
+        Assert.Equal(3, completed.CodesFound);
+        Assert.Equal(0, completed.CodeErrors);
+        Assert.Single(client.Requests); // The complete KI was found in the first response and reused.
+        var entries = await fixture.Files.ReadEntriesPageAsync(job.Id, completed.NextBatchNumber, null, cancellationToken: ct);
+        Assert.Equal(new[] { full, full, full }, entries.Items.Select(entry => entry.Code));
+        Assert.Equal(new string?[] { raw, null, raw }, entries.Items.Select(entry => entry.OriginalCode));
+        Assert.All(entries.Items, entry => Assert.True(entry.OwnerKnown));
+        var reopened = new BulkCodeFileStore(fixture.DirectoryPath);
+        var persisted = await reopened.ReadEntriesPageAsync(job.Id, completed.NextBatchNumber, null, cancellationToken: ct);
+        Assert.Equal(entries.Items, persisted.Items);
+        var exported = new List<string>();
+        await foreach (var code in reopened.ReadCodesAsync(job.Id, completed.NextBatchNumber, new HashSet<string>(), ct)) exported.Add(code);
+        Assert.Equal(new[] { full, full, full }, exported);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SgtinFallbackPauseOrAccessDenialKeepsBatchResumable(bool denyAccess)
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var ct = TestContext.Current.CancellationToken;
+        const string raw = "046000000000005ABCDE";
+        var bytes = Encoding.UTF8.GetBytes(raw);
+        await using var source = new MemoryStream(bytes);
+        var job = await fixture.Service.UploadAsync(DemoProfile, "sgtin-pause.txt", bytes.Length, source, ct);
+        var client = new SgtinClient(raw, secondStatus: denyAccess ? 401 : null,
+            afterFirst: denyAccess ? null : () => fixture.Service.PauseAsync(DemoProfile, job.Id, ct));
+        await fixture.Processor(client).ProcessNextAsync(ct);
+        var paused = (await fixture.Service.GetAsync(DemoProfile, job.Id, ct))!;
+        Assert.Equal("Paused", paused.State);
+        Assert.Equal(0, paused.CodesCompleted);
+        Assert.Equal(0, paused.FailedBatches);
+        Assert.False(fixture.Files.FragmentExists(job.Id, 0));
+        Assert.Equal(denyAccess ? 2 : 1, client.Requests.Count);
+        await fixture.Service.ResumeAsync(DemoProfile, job.Id, ct);
+        await fixture.Processor(new SgtinClient(raw)).ProcessNextAsync(ct);
+        Assert.Equal("Completed", (await fixture.Service.GetAsync(DemoProfile, job.Id, ct))!.State);
+        Assert.Equal(1, fixture.Files.FragmentSummary(job.Id, 0).Found);
+    }
+
+    private sealed class SgtinClient(string raw, int? secondStatus = null, Func<Task>? afterFirst = null) : ITrueApiClient
+    {
+        public Uri BaseAddress { get; } = new("https://production.trueapi.mock.invalid");
+        public List<IntegrationRequest> Requests { get; } = [];
+        public async Task<IntegrationExchange> ExecuteAsync(IntegrationRequest request, CancellationToken cancellationToken)
+        {
+            Requests.Add(request);
+            var codes = JsonSerializer.Deserialize<string[]>(request.Body!)!;
+            var items = codes.Select(code => code == raw
+                ? new CodeInfoItem(new CisInfo { RequestedCis = code, Cis = code }, "404", "КИ не найден")
+                : new CodeInfoItem(new CisInfo { RequestedCis = code, Cis = code, Status = "INTRODUCED", OwnerInn = "7700000000" })).ToArray();
+            if (Requests.Count == 1 && afterFirst is not null) await afterFirst();
+            return new(Requests.Count == 2 && secondStatus is { } status ? status : items.Any(CodeInfoResults.IsFound) ? 200 : 404,
+                request.Method, request.Url, request.Headers, request.Body, new Dictionary<string, string>(),
+                JsonSerializer.Serialize(items, new JsonSerializerOptions(JsonSerializerDefaults.Web)), TimeSpan.FromMilliseconds(1));
+        }
+    }
+
+    [Fact]
     public async Task SerialNumberBracketSequencesAreSentWithoutRejection()
     {
         await using var fixture = await Fixture.CreateAsync();
@@ -364,6 +438,7 @@ public sealed class BulkCodeFileJobTests
     private sealed class Fixture : IAsyncDisposable
     {
         private readonly string _directory;
+        public string DirectoryPath => _directory;
         public PooledDbContextFactory<WorkbenchDbContext> Factory { get; }
         public BulkCodeJobRepository Jobs { get; }
         public BulkCodeFileStore Files { get; }

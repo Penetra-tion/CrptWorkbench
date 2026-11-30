@@ -65,11 +65,13 @@ public sealed class MercuryNetworkGuardHandler : DelegatingHandler
 
 public sealed class MockMercuryClient : IMercuryClient
 {
+    internal const string ExampleUid = "0000-0000-0000-0000-0000-0000-0000-0001";
+
     public async Task<IntegrationExchange> ExecuteAsync(IntegrationRequest request, CancellationToken cancellationToken = default)
     {
         using var slot = await ApiRequestLimiter.Shared.AcquireAsync(ApiConcurrencyService.Mercury, cancellationToken);
         var uid = request.Url.Split("uuid=", 2)[1];
-        var found = uid == "0000-0000-0000-0000-0000-0000-0000-0001";
+        var found = uid == ExampleUid;
         var body = found ? JsonSerializer.Serialize(new
         {
             uid, status = "оформлен", issueDate = "25.09.2026 01:12:57 МСК", batchNumbers = new[] { "2509" },

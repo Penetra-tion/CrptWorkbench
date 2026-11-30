@@ -44,6 +44,9 @@ try
         .AddInteractiveServerComponents();
 
     var dataDirectory = integrationOptions.DataDirectory!;
+    builder.Services.AddSingleton(sp => new LogRetentionMaintenance(builder.Configuration, dataDirectory,
+        sp.GetRequiredService<ILogger<LogRetentionMaintenance>>()));
+    builder.Services.AddHostedService<LogRetentionHostedService>();
     Directory.CreateDirectory(dataDirectory);
     using var instanceLock = new FileStream(Path.Combine(dataDirectory, "workbench.instance.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
     var keysDirectory = Path.Combine(dataDirectory, "keys");
@@ -59,6 +62,10 @@ try
 
     builder.Services.AddScoped<IProfileRepository, ProfileRepository>();
     builder.Services.AddScoped<IApiRequestLogRepository, ApiRequestLogRepository>();
+    builder.Services.AddScoped<IBackgroundJobRepository, BackgroundJobRepository>();
+    builder.Services.AddScoped<BackgroundJobService>();
+    builder.Services.AddScoped<WorkbenchTabSession>();
+    builder.Services.AddScoped<SessionJobPages>();
     builder.Services.AddScoped<IPackageDocumentRepository, PackageDocumentRepository>();
     builder.Services.AddScoped<ISuzUtilisationRepository, SuzUtilisationRepository>();
     builder.Services.AddScoped<ISuzCodeSpreadsheetReader, SuzCodeSpreadsheetReader>();
@@ -67,10 +74,18 @@ try
     builder.Services.AddScoped<AggregationTreeJobService>();
     builder.Services.AddScoped<AggregationTreeJobProcessor>();
     builder.Services.AddSingleton<AggregationTreeDownloadTickets>();
+    builder.Services.AddSingleton<TreeResultDownloads>();
     builder.Services.AddHostedService<AggregationTreeJobWorker>();
     builder.Services.AddScoped<IBulkCodeJobRepository, BulkCodeJobRepository>();
     builder.Services.AddScoped<IBulkShipmentCheckRepository, BulkShipmentCheckRepository>();
     builder.Services.AddSingleton<IBulkCodeFileStore>(new BulkCodeFileStore(dataDirectory));
+    builder.Services.AddSingleton<IListComparisonStore>(sp => new ListComparisonStore(dataDirectory, sp.GetRequiredService<TimeProvider>()));
+    builder.Services.AddScoped<ListComparisonService>();
+    builder.Services.AddSingleton<ListComparisonDownloads>();
+    builder.Services.AddHostedService<ListComparisonWorker>();
+    builder.Services.AddSingleton<CompositionJobs>();
+    builder.Services.AddSingleton<CompositionDownloads>();
+    builder.Services.AddHostedService<CompositionWorker>();
     builder.Services.AddSingleton(integrationOptions);
     builder.Services.AddScoped<IFavoriteApiOperationRepository, FavoriteApiOperationRepository>();
     builder.Services.AddScoped<ISecretStore, DataProtectionSecretStore>();
@@ -134,7 +149,6 @@ try
 
     builder.Services.AddSingleton<IApiRequestLimiter>(ApiRequestLimiter.Shared);
     builder.Services.AddTransient<MockOnlyNetworkGuardHandler>();
-    builder.Services.AddTransient<ProductionTrueApiNetworkGuardHandler>();
     builder.Services.AddTransient<ProductionNationalCatalogNetworkGuardHandler>();
     builder.Services.AddTransient<CorrelationIdHandler>();
     builder.Services.AddTransient<LoggingHandler>();
@@ -166,7 +180,8 @@ try
     builder.Services.AddHttpClient(HttpClientNames.TrueApiProduction, client => client.BaseAddress = new Uri(integrationOptions.TrueApiBaseUrl.TrimEnd('/') + "/"))
         .RemoveAllLoggers()
         .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false })
-        .AddHttpMessageHandler<ProductionTrueApiNetworkGuardHandler>()
+        .AddHttpMessageHandler(_ => new ProductionTrueApiNetworkGuardHandler(integrationOptions.Mode == CrptIntegrationMode.Production
+            ? integrationOptions.TrueApiBaseUrl : CrptIntegrationOptions.ProductionTrueApiBaseUrl))
         .AddHttpMessageHandler<CorrelationIdHandler>()
         .AddHttpMessageHandler<LoggingHandler>()
         .AddHttpMessageHandler(services => new ApiConcurrencyHandler(services.GetRequiredService<IApiRequestLimiter>(), ApiConcurrencyService.TrueApi));
@@ -211,6 +226,8 @@ try
     app.UseAntiforgery();
 
     app.MapGet("/health/live", () => Results.Ok(new { status = "live" }));
+    ListComparisonDownloads.Map(app);
+    CompositionDownloads.Map(app);
     app.MapGet("/bulk-code-download", async (string ticket, BulkCodeDownloadTickets tickets, BulkCodeFileService service,
         BulkShipmentFileService shipments, CancellationToken cancellationToken) =>
     {
@@ -254,6 +271,17 @@ try
             } while (cursor is not null);
             await writer.FlushAsync(cancellationToken);
         }, "text/plain; charset=utf-8", $"rejected-{jobId:N}.txt");
+    });
+    app.MapGet("/aggregation-result-download", async (string ticket, TreeResultDownloads downloads,
+        IProfileRepository profiles, CrptIntegrationOptions options, HttpContext http, CancellationToken cancellationToken) =>
+    {
+        var download = downloads.Take(ticket, options.Mode);
+        if (download is null || await profiles.GetAsync(download.ProfileId, cancellationToken) is null)
+            return Results.NotFound();
+
+        http.Response.Headers.CacheControl = "no-store";
+        return Results.Stream(download.Result.OpenTxtStream(download.Options, cancellationToken),
+            "text/plain; charset=utf-8", "aggregation.txt");
     });
     app.MapGet("/aggregation-tree-download", async (string ticket, AggregationTreeDownloadTickets tickets,
         AggregationTreeJobService service, CrptIntegrationOptions options, CancellationToken cancellationToken) =>
@@ -332,8 +360,8 @@ static void ValidateOptions(CrptIntegrationOptions options)
     if (options.TokenCacheHours is < 1 or > 9)
         throw new InvalidOperationException("Crpt:TokenCacheHours must be between 1 and 9.");
     if (options.Mode == CrptIntegrationMode.Production &&
-        !string.Equals(options.TrueApiBaseUrl.TrimEnd('/'), CrptIntegrationOptions.ProductionTrueApiBaseUrl, StringComparison.Ordinal))
-        throw new InvalidOperationException("Production True API base URL must match the approved endpoint.");
+        !CrptIntegrationOptions.IsApprovedTrueApiBaseUrl(options.TrueApiBaseUrl))
+        throw new InvalidOperationException("True API base URL must match an approved endpoint.");
     if (options.Mode == CrptIntegrationMode.Production &&
         !string.Equals(options.NationalCatalogBaseUrl.TrimEnd('/'), CrptIntegrationOptions.ProductionNationalCatalogBaseUrl, StringComparison.Ordinal))
         throw new InvalidOperationException("Production National Catalog base URL must match the approved endpoint.");

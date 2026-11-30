@@ -2,13 +2,14 @@
 @inject AggregationTreeJobService Jobs
 @inject AggregationTreeDownloadTickets Tickets
 @inject WorkbenchContext Workbench
+@inject SessionJobPages SessionJobs
 @inject IJSRuntime JavaScript
 @inject NavigationManager Navigation
 
 <div class="aggregation-jobs">
-    <FileTextInput ZoneId="aggregation-source-drop" FileId="aggregation-source-file" Disabled="@_busy" Hint="TXT UTF-8, один код на строку. Файл сохраняется как фоновое задание." OnFileChange="UploadAsync">
+    <FileTextInput ZoneId="aggregation-source-drop" FileId="aggregation-source-file" Disabled="@(_busy || _module is null)" Hint="TXT UTF-8, один код на строку. Файл сохраняется как фоновое задание." OnFileChange="UploadAsync">
         <label for="aggregation-source-text">Коды маркировки</label>
-        <textarea id="aggregation-source-text" rows="7" disabled="@_busy" spellcheck="false" placeholder="Один код на строку"></textarea>
+        <textarea id="aggregation-source-text" rows="7" disabled="@(_busy || _module is null)" spellcheck="false" placeholder="Один код на строку"></textarea>
     </FileTextInput>
     <div class="actions"><button class="button primary" disabled="@_busy" @onclick="PrepareTextAsync">@(_busy ? "Подготовка…" : "Подготовить список")</button>
         <TraceXSqlImport Bulk="true" Disabled="@_busy" OnPreparedSource="PrepareTraceXAsync" />
@@ -16,7 +17,8 @@
     <label class="checkbox-field"><input type="checkbox" @bind="_siblings" disabled="@_busy" /><span>Загружать соседние ветви</span></label>
     <p class="muted">Подготовьте источник, затем запустите задание. После паузы или перезапуска продолжение выполняется вручную.</p>
     @if (_error is not null) { <p class="error-text" role="alert">@_error</p> }
-    <div class="actions"><h3>Сохранённые задания</h3><button class="button ghost" disabled="@_busy" @onclick="RefreshTreeAsync">Обновить</button></div>
+    <div class="actions"><h3>Задания</h3><button class="button ghost" disabled="@_busy" @onclick="RefreshTreeAsync">Обновить</button></div>
+    <JobSessionNotice FromHistory="@(OpenJobId is not null)" />
     @foreach (var job in _jobs)
     {
         <article @key="job.Id" class="panel aggregation-job">
@@ -80,10 +82,12 @@
     private bool _busy, _siblings, _fullTree = true, _hasMore, _rejectedHasMore = true;
     private string? _error;
     private long? _rejectedCursor;
-    private long? _pageCursor;
+    private RecordPageCursor? _pageCursor;
     private string _treeKey = "";
     private Task? _poll;
     private Guid? _requestedJob;
+    private Guid? _lastOpenJobId;
+    private bool _parametersInitialized;
     private int _profileVersion;
     protected override async Task OnInitializedAsync()
     {
@@ -92,13 +96,25 @@
     }
     protected override async Task OnParametersSetAsync()
     {
+        if (!_parametersInitialized || _lastOpenJobId != OpenJobId)
+        {
+            _profileVersion++;
+            _profileCancellation.Cancel(); _profileCancellation.Dispose(); _profileCancellation = new();
+            _busy = false;
+            _parametersInitialized = true; _lastOpenJobId = OpenJobId;
+            _requestedJob = null; _jobs.Clear(); _opened = null; _pageCursor = null; _hasMore = false;
+            var parameterVersion = _profileVersion;
+            if (SessionJobs.IsReady) await RefreshSafeAsync();
+            if (parameterVersion != _profileVersion) return;
+        }
         if (OpenJobId is { } id && id != _requestedJob && Workbench.ProfileId is { } profile)
         {
+            var parameterVersion = _profileVersion;
             _requestedJob = id;
             try
             {
                 var job = await Jobs.GetAsync(profile, id, _lifetime.Token);
-                if (Workbench.ProfileId != profile) return;
+                if (Workbench.ProfileId != profile || parameterVersion != _profileVersion) return;
                 if (job is null) _error = "Задание не найдено в выбранном профиле или удалено.";
                 else
                 {
@@ -113,8 +129,11 @@
     protected override async Task OnAfterRenderAsync(bool firstRender)
     {
         if (!firstRender) return;
+        await SessionJobs.InitializeAsync();
         _module = await JavaScript.InvokeAsync<IJSObjectReference>("import", "./js/package-drop.js");
         if (!string.IsNullOrEmpty(InitialText)) await _module.InvokeVoidAsync("setText", "aggregation-source-text", InitialText);
+        await RefreshSafeAsync();
+        StateHasChanged();
     }
     private void ProfileChanged(object? sender, Guid? id) => _ = InvokeAsync(async () =>
     {
@@ -126,27 +145,35 @@
     private async Task PollAsync()
     {
         using var timer = new PeriodicTimer(TimeSpan.FromSeconds(3));
-        try { while (await timer.WaitForNextTickAsync(_lifetime.Token)) await InvokeAsync(async () => { if (!_busy) { try { await RefreshLoadedAsync(); } catch (Exception) { if (!_lifetime.IsCancellationRequested) _error = "Не удалось обновить задания."; } StateHasChanged(); } }); }
+        try { while (await timer.WaitForNextTickAsync(_lifetime.Token)) await InvokeAsync(async () => { if (!_busy) { try { if (await RefreshLoadedAsync()) StateHasChanged(); } catch (Exception) { if (!_lifetime.IsCancellationRequested) { _error = "Не удалось обновить задания."; StateHasChanged(); } } } }); }
         catch (OperationCanceledException) when (_lifetime.IsCancellationRequested) { }
     }
-    private Task RefreshLoadedAsync() => RefreshJobsAsync(activeOnly: true);
-    private async Task RefreshJobsAsync(bool activeOnly)
+    private Task<bool> RefreshLoadedAsync() => RefreshJobsAsync(activeOnly: true);
+
+    private async Task<bool> RefreshJobsAsync(bool activeOnly)
     {
         var profile = Workbench.ProfileId;
-        if (profile is null) return;
+        if (profile is null) return false;
         var version = _profileVersion;
         var ids = _jobs.Where(job => !activeOnly || job.State is "Queued" or "Running" or "PauseRequested" or "CancelRequested" or "Deleting")
             .Select(job => job.Id).ToArray();
-        if (ids.Length == 0) return;
+        if (ids.Length == 0) return false;
         var refreshed = (await Jobs.GetManyAsync(profile.Value, ids, _lifetime.Token)).ToDictionary(job => job.Id);
-        if (Workbench.ProfileId != profile || version != _profileVersion) return;
+        if (Workbench.ProfileId != profile || version != _profileVersion) return false;
         var requested = ids.ToHashSet();
+        var changed = false;
         for (var i = _jobs.Count - 1; i >= 0; i--)
         {
             if (!requested.Contains(_jobs[i].Id)) continue;
-            if (refreshed.TryGetValue(_jobs[i].Id, out var updated)) _jobs[i] = updated;
+            if (refreshed.TryGetValue(_jobs[i].Id, out var updated))
+            {
+                if (_jobs[i] == updated) continue;
+                _jobs[i] = updated;
+            }
             else _jobs.RemoveAt(i);
+            changed = true;
         }
+        return changed;
     }
     private async Task RefreshSafeAsync()
     {
@@ -167,15 +194,16 @@
     private async Task RefreshAsync()
     {
         if (Workbench.ProfileId is not { } profile) return;
-        var page = await Jobs.ListAsync(profile, cancellationToken: _lifetime.Token);
-        if (Workbench.ProfileId != profile) return;
+        var version = _profileVersion;
+        var page = await SessionTreePageAsync(profile);
+        if (Workbench.ProfileId != profile || version != _profileVersion) return;
         if (_pageCursor is null)
         {
-            _hasMore = page.Count == 100;
-            _pageCursor = page.LastOrDefault()?.CreatedAt.ToUnixTimeMilliseconds();
+            _hasMore = page.NextCursor is not null;
+            _pageCursor = page.NextCursor;
         }
-        var old = _jobs.Where(j => page.All(current => current.Id != j.Id)).ToArray();
-        _jobs.Clear(); _jobs.AddRange(page); _jobs.AddRange(old);
+        var old = OpenJobId is null ? _jobs.Where(j => page.Items.All(current => current.Id != j.Id)).ToArray() : [];
+        _jobs.Clear(); _jobs.AddRange(page.Items); _jobs.AddRange(old);
         await RefreshJobsAsync(activeOnly: false);
 
     }
@@ -183,11 +211,15 @@
     private async Task LoadMorePageAsync()
     {
         if (Workbench.ProfileId is not { } profile || _pageCursor is null) return;
-        var page = await Jobs.ListAsync(profile, _pageCursor, _lifetime.Token);
-        if (Workbench.ProfileId != profile) return;
-        _jobs.AddRange(page.Where(j => _jobs.All(old => old.Id != j.Id))); _hasMore = page.Count == 100;
-        if (page.Count > 0) _pageCursor = page[^1].CreatedAt.ToUnixTimeMilliseconds();
+        var version = _profileVersion;
+        var page = await SessionTreePageAsync(profile, _pageCursor);
+        if (Workbench.ProfileId != profile || version != _profileVersion) return;
+        _jobs.AddRange(page.Items.Where(j => _jobs.All(old => old.Id != j.Id)));
+        _hasMore = page.NextCursor is not null; _pageCursor = page.NextCursor;
     }
+    private Task<RecordPage<AggregationTreeJob>> SessionTreePageAsync(Guid profile, RecordPageCursor? cursor = null) =>
+        SessionJobs.ListAsync(profile, BackgroundJobKind.AggregationTree, cursor,
+            (ids, ct) => Jobs.GetManyAsync(profile, ids, ct), x => x.Id, _lifetime.Token, OpenJobId);
     private async Task PrepareTextAsync() => await ActAsync(async () =>
     {
         if (_module is null || Workbench.ProfileId is not { } profile) return;
@@ -195,7 +227,8 @@
         var token = cancellation.Token;
         await using var reference = await _module.InvokeAsync<IJSStreamReference>("readText", token, "aggregation-source-text");
         await using var source = await reference.OpenReadStreamAsync(long.MaxValue, token);
-        await Jobs.PrepareAsync(profile, "Вставленный список", source, token);
+        var job = await Jobs.PrepareAsync(profile, "Вставленный список", source, token);
+        await SessionJobs.RememberAsync(profile, BackgroundJobKind.AggregationTree, job.Id);
     });
     private async Task UploadAsync(InputFileChangeEventArgs args) => await ActAsync(async () =>
     {
@@ -203,14 +236,20 @@
         using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token, _profileCancellation.Token);
         var token = cancellation.Token;
         await using var source = args.File.OpenReadStream(long.MaxValue, token);
-        await Jobs.PrepareAsync(profile, args.File.Name, source, token);
+        var job = await Jobs.PrepareAsync(profile, args.File.Name, source, token);
+        await SessionJobs.RememberAsync(profile, BackgroundJobKind.AggregationTree, job.Id);
     });
     private async Task PrepareTraceXAsync((Guid ProfileId, long Bytes, Stream Source) source)
     {
         if (_busy || Workbench.ProfileId != source.ProfileId) throw new InvalidOperationException("Выберите исходный профиль и повторите подготовку.");
         _busy = true; _error = null;
         using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token, _profileCancellation.Token);
-        try { await Jobs.PrepareAsync(source.ProfileId, "TraceX", source.Source, cancellation.Token); await RefreshAsync(); }
+        try
+        {
+            var job = await Jobs.PrepareAsync(source.ProfileId, "TraceX", source.Source, cancellation.Token);
+            await SessionJobs.RememberAsync(source.ProfileId, BackgroundJobKind.AggregationTree, job.Id);
+            await RefreshAsync();
+        }
         finally { _busy = false; }
     }
     private async Task StartAsync(AggregationTreeJob job) => await ActAsync(async () => { await Jobs.StartAsync(job.ProfileId, job.Id, _siblings, _lifetime.Token); });

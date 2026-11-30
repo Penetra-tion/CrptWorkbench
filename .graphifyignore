@@ -1,0 +1,16 @@
+/artifacts/
+/.agent/
+/.agents/
+/.codex/
+/.dotnet-cli/
+/outputs/
+/TestResults/
+**/App_Data/
+**/bin/
+**/obj/
+appsettings*.json
+.env*
+*.pfx
+*.p12
+*.pem
+*.key

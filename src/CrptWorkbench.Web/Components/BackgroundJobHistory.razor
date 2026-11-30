@@ -1,0 +1,92 @@
+@inject BackgroundJobService Jobs
+@inject WorkbenchContext Workbench
+@implements IDisposable
+
+<section class="panel" aria-label="История фоновых заданий">
+    <div class="page-heading"><h1>Фоновые задания</h1><button class="button ghost" disabled="@_loading" @onclick="ReloadAsync">Обновить задания</button></div>
+    <label>Операция <select value="@_filter" @onchange="FilterChangedAsync"><option value="">Все операции</option>@foreach (var kind in Enum.GetValues<BackgroundJobKind>()) { <option value="@kind">@KindName(kind)</option> }</select></label>
+    @if (_error is not null) { <p class="error-text" role="alert">@_error</p> }
+    @if (_items.Count == 0) { <p class="empty">@(_loading ? "Загрузка заданий…" : "Задания выбранного профиля и режима не найдены.")</p> }
+    else
+    {
+        <div class="job-history-table"><table><thead><tr><th>Время</th><th>Операция</th><th>Задание</th><th>Состояние</th></tr></thead><tbody>
+            @foreach (var job in _items)
+            {
+                <tr><td>@DateTimeOffset.FromUnixTimeMilliseconds(job.CreatedAtUnixMs).ToLocalTime().ToString("dd.MM.yyyy HH:mm")</td><td>@KindName(job.Kind)</td><td><a href="@JobUrl(job)">@(string.IsNullOrWhiteSpace(job.Name) ? job.Id.ToString("D") : job.Name)</a></td><td>@StateName(job.State) @if (job.RequiresAttention) { <span class="muted">· Требует внимания</span> }</td></tr>
+            }
+        </tbody></table></div>
+        <ShowMore VisibleCount="@_items.Count" TotalCount="@_total" HasMore="@(_cursor is not null)" Loading="@_loading" OnMore="LoadMoreAsync" />
+    }
+</section>
+
+@code {
+    private readonly List<BackgroundJobSummary> _items = [];
+    private RecordPageCursor? _cursor;
+    private long? _total;
+    private string _filter = "";
+    private string? _error;
+    private bool _loading;
+    private bool _disposed;
+    private int _version;
+
+    protected override async Task OnInitializedAsync()
+    {
+        Workbench.ProfileChanged += ProfileChanged;
+        await ReloadAsync();
+    }
+    private void ProfileChanged(object? sender, Guid? profileId) => _ = InvokeAsync(ReloadAsync);
+    private async Task FilterChangedAsync(ChangeEventArgs args)
+    {
+        _filter = args.Value?.ToString() ?? "";
+        await ReloadAsync();
+    }
+    private Task ReloadAsync()
+    {
+        _version++;
+        _items.Clear(); _cursor = null; _total = null; _error = null;
+        return LoadAsync(false);
+    }
+    private Task LoadMoreAsync() => _loading || _cursor is null ? Task.CompletedTask : LoadAsync(true);
+    private async Task LoadAsync(bool append)
+    {
+        var version = _version;
+        var profile = Workbench.ProfileId;
+        if (_disposed || profile is null) { _loading = false; return; }
+        _loading = true;
+        try
+        {
+            BackgroundJobKind? kind = Enum.TryParse<BackgroundJobKind>(_filter, out var parsed) ? parsed : null;
+            var page = await Jobs.ListPageAsync(profile.Value, kind, append ? _cursor : null);
+            if (_disposed || version != _version || profile != Workbench.ProfileId) return;
+            if (!append) _items.Clear();
+            _items.AddRange(page.Items.Where(x => _items.All(existing => existing.Id != x.Id || existing.Kind != x.Kind)));
+            _cursor = page.NextCursor; _total = page.TotalCount; _error = null;
+        }
+        catch (Exception) { if (!_disposed && version == _version) _error = "Не удалось загрузить задания. Повторите обновление."; }
+        finally { if (!_disposed && version == _version) { _loading = false; StateHasChanged(); } }
+    }
+    internal static string JobUrl(BackgroundJobSummary job) => job.Kind switch
+    {
+        BackgroundJobKind.BulkCodes => $"/console?operation=true-api.code-info-bulk&bulkJob={job.Id:D}",
+        BackgroundJobKind.AggregationTree => $"/console?operation=true-api.aggregation-tree&aggregationJob={job.Id:D}",
+        BackgroundJobKind.PackageAggregation => $"/package-aggregation?job={job.Id:D}",
+        BackgroundJobKind.PackageTransformation => $"/package-transformation?job={job.Id:D}",
+        BackgroundJobKind.CodeCorrection => $"/code-correction?job={job.Id:D}",
+        _ => $"/suz-utilisation?job={job.Id:D}"
+    };
+    private static string KindName(BackgroundJobKind kind) => kind switch
+    {
+        BackgroundJobKind.BulkCodes => "Запрос по кодам +", BackgroundJobKind.AggregationTree => "Дерево агрегации",
+        BackgroundJobKind.PackageAggregation => "Формирование упаковок", BackgroundJobKind.PackageTransformation => "Трансформация упаковок",
+        BackgroundJobKind.CodeCorrection => "Коррекция кодов", _ => "Нанесение СУЗ"
+    };
+    private static string StateName(string state) => state switch
+    {
+        "Ready" => "Готово к запуску", "Prepared" => "Подготовлено", "Queued" => "В очереди", "Running" => "Выполняется",
+        "Sending" => "Отправляется", "Tracking" => "Ожидание квитанции", "PauseRequested" => "Приостанавливается",
+        "Paused" => "Приостановлено", "CancelRequested" => "Отменяется", "Canceled" => "Отменено", "Deleting" => "Удаляется",
+        "Completed" or "Finished" => "Завершено", "Partial" => "Завершено частично", "Failed" or "Rejected" => "Ошибка",
+        "Unknown" => "Результат отправки неизвестен", _ => state
+    };
+    public void Dispose() { _disposed = true; _version++; Workbench.ProfileChanged -= ProfileChanged; }
+}

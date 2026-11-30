@@ -34,7 +34,7 @@ internal static class ShipmentDocumentRequest
 
     public static bool IsBody(Uri uri) => uri.Query.StartsWith("?body=true&", StringComparison.Ordinal);
 
-    public static bool IsVerifiedBodyRequest(HttpRequestMessage request)
+    public static bool IsVerifiedBodyRequest(HttpRequestMessage request, string host)
     {
         if (request.Method != HttpMethod.Get || request.Content is not null || request.RequestUri is not { } uri ||
             !request.Options.TryGetValue(VerifiedBody, out var verified) || !verified || !IsBody(uri)) return false;
@@ -43,7 +43,7 @@ internal static class ShipmentDocumentRequest
         try
         {
             Build(new IntegrationRequest(OperationId, "GET", uri.PathAndQuery[prefix.Length..],
-                new Dictionary<string, string>(), null, string.Empty), "markirovka.crpt.ru");
+                new Dictionary<string, string>(), null, string.Empty), host);
             return true;
         }
         catch (InvalidOperationException) { return false; }

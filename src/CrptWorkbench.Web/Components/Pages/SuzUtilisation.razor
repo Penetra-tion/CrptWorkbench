@@ -3,10 +3,12 @@
 @inject SuzUtilisationService Utilisation
 @inject FavoriteProductGroupService FavoriteGroups
 @inject WorkbenchContext Workbench
+@inject SessionJobPages SessionJobs
 @inject IJSRuntime JavaScript
 @inject IOptions<CrptIntegrationOptions> IntegrationOptions
 
 <PageTitle>Нанесение — CRPT Workbench</PageTitle>
+<JobSessionNotice FromHistory="@(RequestedJob is not null)" />
 <a class="operations-back" href="/operations"><span aria-hidden="true">←</span><span>Все операции</span></a>
 <div class="page-heading"><div><span class="eyebrow">СУЗ</span><h1>Нанесение</h1></div></div>
 <div class="utilisation-page">
@@ -94,8 +96,8 @@
         <details class="mock-example"><summary>Тестовые данные для Mock</summary><p class="muted">Заполнить молочную продукцию, дату производства и срок годности.</p><button type="button" class="button ghost" disabled="@_busy" @onclick="UseMockExampleAsync">Заполнить пример</button></details>
     }
     <label for="utilisation-text">Список полных кодов</label>
-    <FileTextInput ZoneId="utilisation-file-drop" FileId="utilisation-file" Disabled="@_busy" Accept=".txt,.csv,.xlsx" AttachLabel="Выбрать TXT, CSV или XLSX" MultipleFilesError="Выберите только один файл." OnFileChange="ReadFileAsync">
-        <textarea id="utilisation-text" rows="6" disabled="@_busy" spellcheck="false" placeholder="Полный код на строку"></textarea>
+    <FileTextInput ZoneId="utilisation-file-drop" FileId="utilisation-file" Disabled="@(_busy || _module is null)" Accept=".txt,.csv,.xlsx" AttachLabel="Выбрать TXT, CSV или XLSX" MultipleFilesError="Выберите только один файл." OnFileChange="ReadFileAsync">
+        <textarea id="utilisation-text" rows="6" disabled="@(_busy || _module is null)" spellcheck="false" placeholder="Полный код на строку"></textarea>
     </FileTextInput>
     <div class="actions">
         <button type="button" class="button ghost" disabled="@_busy" @onclick="ReadTextAsync">Загрузить список</button>

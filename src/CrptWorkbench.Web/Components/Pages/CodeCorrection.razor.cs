@@ -9,6 +9,11 @@ namespace CrptWorkbench.Web.Components.Pages;
 
 public partial class CodeCorrection
 {
+    [SupplyParameterFromQuery(Name = "job")] public Guid? RequestedJob { get; set; }
+    protected override async Task OnParametersSetAsync()
+    {
+        if (SessionJobs.IsReady) await RefreshDocumentsAsync();
+    }
     private const string FavoriteGroupsOnlyStorageKey = "crpt-workbench-code-correction-favorite-groups-only";
     private readonly HashSet<string> _favoriteGroupCodes = new(StringComparer.Ordinal);
     private bool _favoriteGroupsOnly, _savingFavorite;
@@ -47,6 +52,7 @@ public partial class CodeCorrection
     protected override async Task OnAfterRenderAsync(bool firstRender)
     {
         if (!firstRender) return;
+        await SessionJobs.InitializeAsync();
         _module = await JavaScript.InvokeAsync<IJSObjectReference>("import", "./js/package-drop.js");
         _reference = DotNetObjectReference.Create(this);
         await _module.InvokeVoidAsync("attachText", "correction-text", _reference);
@@ -214,6 +220,7 @@ public partial class CodeCorrection
         if (Workbench.ProfileId is not { } id || !CanSend) return;
         ++_loadVersion; _loadingDocuments = false; _documents = []; _documentCursor = null; _documentTotal = null;
         var document = await Corrections.SubmitAsync(id, Request(), _checkBeforeSending, _checkId, token);
+        await SessionJobs.RememberAsync(id, BackgroundJobKind.CodeCorrection, document.Id);
         if (!Current(version)) return;
         _documents = []; _documentCursor = null; _documentTotal = null;
         _codes.Clear(); Invalidate();
@@ -273,7 +280,9 @@ public partial class CodeCorrection
             }
             else
             {
-                var page = await Corrections.ListPageAsync(id, append ? _documentCursor : null, _lifetime.Token);
+                var page = await SessionJobs.ListAsync(id, BackgroundJobKind.CodeCorrection, append ? _documentCursor : null,
+                    (ids, ct) => Corrections.GetManyAsync(id, ids, ct), x => x.Id, _lifetime.Token,
+                    RequestedJob, x => x.Mode == IntegrationOptions.Value.Mode);
                 if (Current(context) && load == _loadVersion)
                 {
                     _documents = append ? _documents.Concat(page.Items).DistinctBy(x => x.Id).ToArray() : page.Items;

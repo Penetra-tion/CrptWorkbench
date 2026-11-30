@@ -33,6 +33,10 @@
                 <span class="outcome-badge @appearance.CssClass"><span class="outcome-icon" aria-hidden="true">@appearance.Icon</span>@(found ? CodeInfoResults.StatusLabel(info?.Status) : string.IsNullOrWhiteSpace(item.ErrorCode) ? "Ошибка" : $"Ошибка {item.ErrorCode}")</span>
             </header>
             <div class="requested-code"><span class="eyebrow">Код маркировки</span><code>@(info?.RequestedCis ?? info?.Cis ?? "—")</code></div>
+            @if (item.OriginalCode is { } originalCode)
+            {
+                <p class="muted">Найден после добавления 01/21. Исходный код: <code>@originalCode</code></p>
+            }
             @if (ShowOwnCodeAction && found && (info?.RequestedCis ?? info?.Cis) is { } ownCode)
             {
                 <button type="button" class="button ghost" disabled="@Busy" @onclick="() => OnCodeSelected.InvokeAsync(ownCode)">Открыть код с историей документов</button>

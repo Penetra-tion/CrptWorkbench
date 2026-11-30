@@ -1,0 +1,234 @@
+@page "/list-comparison"
+@implements IAsyncDisposable
+@inject ListComparisonService Comparisons
+@inject ListComparisonDownloads Downloads
+@inject WorkbenchContext Workbench
+@inject IOptions<CrptIntegrationOptions> Integration
+@inject IJSRuntime JavaScript
+
+<PageTitle>Сверка списков — CRPT Workbench</PageTitle>
+<div class="page-heading"><div><span class="eyebrow">Локальные инструменты</span><h1>Сверка списков</h1></div></div>
+<p class="muted">Сравните состав двух списков и количество повторов. До 1 000 000 записей с каждой стороны. Обработка выполняется локально.</p>
+<p class="notice">Временный результат доступен 24 часа после завершения. Обновление страницы и переходы сохраняют его; после перезапуска сервера потребуется новая сверка.</p>
+@if (_error is not null) { <div class="notice error" role="alert">@_error</div> }
+@if (_scope is null)
+{
+    <p class="empty">@(_initialized ? "Выберите профиль для сверки." : "Подготовка сверки…")</p>
+}
+else if (_status is null)
+{
+    <div class="comparison-inputs" @key="_scope">
+        <ComparisonSourceInput @ref="_left" Scope="_scope" Side="А" Disabled="_busy" OnChanged="SourcesChanged" />
+        <ComparisonSourceInput @ref="_right" Scope="_scope" Side="Б" Disabled="_busy" OnChanged="SourcesChanged" />
+    </div>
+    <section class="panel">
+        <label>Режим сравнения<select @bind="_comparisonMode" disabled="@_busy"><option value="@ComparisonMode.Exact">Строка целиком</option><option value="@ComparisonMode.BeforeGs">Без криптохвоста — часть до GS</option></select></label>
+        <p class="muted">Регистр и пробелы сохраняются. Пустые и пробельные строки пропускаются. Обозначение ⟨GS⟩ в предпросмотре показывает настоящий разделитель GS.</p>
+        <button class="button primary" disabled="@(_busy || _left?.Ready != true || _right?.Ready != true)" @onclick="StartAsync">@(_busy ? "Подготовка…" : "Сравнить списки")</button>
+    </section>
+}
+else
+{
+    <section class="panel" aria-label="Состояние сверки">
+        <div class="page-heading"><h2>@StateName(_status.State)</h2><button class="button ghost" disabled="@_busy" @onclick="ClearAsync">Очистить сверку</button></div>
+        <p>Правило: <strong>@(_status.Mode == ComparisonMode.Exact ? "Строка целиком" : "Без криптохвоста — часть до GS")</strong></p>
+        @if (IsRunning)
+        {
+            <p role="status">@_status.Stage</p>
+            <progress aria-label="Обработка сверки"></progress>
+            <button class="button ghost" disabled="@_busy" @onclick="CancelAsync">Отменить сверку</button>
+        }
+        <div class="comparison-totals"><span>Обработано в А: @_status.RowsA</span><span>Обработано в Б: @_status.RowsB</span><span>Пропущено пустых в А: @_status.SkippedA</span><span>Пропущено пустых в Б: @_status.SkippedB</span></div>
+        @if (_status.ExpiresAt is { } expiry) { <p class="muted">Доступно до @expiry.ToLocalTime().ToString("dd.MM.yyyy HH:mm")</p> }
+        @if (_status.Error is not null) { <p class="error-text" role="alert">@_status.Error</p> }
+    </section>
+    @if (_status.State == "Completed")
+    {
+        <section class="panel">
+            <h2>@(_status.Equal ? "Списки совпадают" : "Списки различаются")</h2>
+            <p class="muted">Совпадение означает одинаковые записи с одинаковым количеством повторов. «Разное количество» входит в группу «Есть в обоих».</p>
+            <div class="comparison-groups" role="group" aria-label="Группа результатов">
+                @foreach (var group in Enum.GetValues<ComparisonGroup>())
+                {
+                    <button type="button" class="button @(_group == group ? "primary" : "ghost")" aria-pressed="@(_group == group)" disabled="@_loading" @onclick="() => SelectGroupAsync(group)">@GroupName(group): @_status.Counts.GetValueOrDefault(group)</button>
+                }
+            </div>
+            <div class="comparison-actions"><a class="button ghost" href="@DownloadUrl(false)" download>Скачать TXT</a><a class="button ghost" href="@DownloadUrl(true)" download>Скачать CSV</a></div>
+            <p class="muted">TXT: уникальные сравниваемые значения. CSV: значения, количество в А, количество в Б и разница А − Б.</p>
+            <p class="muted">В CSV перед значениями, похожими на формулы Excel, добавляется защитный апостроф. TXT сохраняет значения без изменений.</p>
+            @if (_rows.Count == 0) { <p class="empty">В этой группе записей нет.</p> }
+            else
+            {
+                <div class="table-wrap"><table data-testid="comparison-results"><thead><tr><th>Сравниваемое значение</th><th>В А</th><th>В Б</th><th>А − Б</th></tr></thead><tbody>
+                    @foreach (var row in _rows) { <tr @key="row.Key"><td><code class="comparison-key">@Visible(row.Key)</code></td><td>@row.CountA</td><td>@row.CountB</td><td>@row.Difference</td></tr> }
+                </tbody></table></div>
+            }
+            <ShowMore VisibleCount="_rows.Count" TotalCount="@_status.Counts.GetValueOrDefault(_group)" HasMore="@(_cursor is not null)" Loading="_loading" OnMore="LoadMoreAsync" />
+        </section>
+    }
+}
+
+@code {
+    private ComparisonScope? _scope;
+    private ComparisonSourceInput? _left, _right;
+    private ComparisonStatus? _status;
+    private ComparisonMode _comparisonMode;
+    private ComparisonGroup _group = ComparisonGroup.OnlyA;
+    private readonly List<ComparisonRow> _rows = [];
+    private string? _cursor, _error;
+    private bool _busy, _loading, _initialized, _disposed;
+    private int _version;
+    private readonly CancellationTokenSource _lifetime = new();
+    private Task? _poll;
+    private bool IsRunning => _status?.State is "Queued" or "Running";
+    private string SessionKey => $"{Workbench.ProfileId:N}:{Integration.Value.Mode}";
+    private static string Visible(string text) => text.Replace("\u001d", "⟨GS⟩", StringComparison.Ordinal);
+    private static string GroupName(ComparisonGroup group) => group switch { ComparisonGroup.OnlyA => "Только в А", ComparisonGroup.OnlyB => "Только в Б", ComparisonGroup.Common => "Есть в обоих", _ => "Разное количество" };
+    private static string StateName(string state) => state switch { "Queued" => "В очереди", "Running" => "Сверка выполняется", "Completed" => "Сверка завершена", "Canceled" => "Сверка отменена", "Failed" => "Ошибка сверки", _ => state };
+
+    protected override void OnInitialized() => Workbench.ProfileChanged += ProfileChanged;
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!firstRender) return;
+        await InitializeSessionAsync();
+        _poll = PollAsync();
+    }
+    private async Task InitializeSessionAsync()
+    {
+        var version = ++_version;
+        var profile = Workbench.ProfileId;
+        var session = SessionKey;
+        _scope = null; _status = null; _rows.Clear(); _left = null; _right = null; _cursor = null; _busy = false; _loading = false;
+        try
+        {
+            var saved = await JavaScript.InvokeAsync<BrowserSession>("crptWorkbench.comparisonSession.read", session);
+            if (_disposed || version != _version) return;
+            if (profile is { } id)
+            {
+                _scope = new(id, Integration.Value.Mode, saved.TabId);
+                if (Guid.TryParse(saved.JobId, out var job))
+                {
+                    var restored = await Comparisons.GetAsync(_scope, job, _lifetime.Token);
+                    if (_disposed || version != _version) return;
+                    _status = restored;
+                    if (_status is null)
+                    {
+                        await JavaScript.InvokeVoidAsync("crptWorkbench.comparisonSession.write", session, (string?)null);
+                        if (_disposed || version != _version) return;
+                        _error = "Временная сверка больше недоступна. Загрузите списки заново.";
+                    }
+                    else if (_status.State == "Completed") await SelectGroupAsync(_group);
+                }
+            }
+        }
+        catch (JSDisconnectedException) { }
+        catch (OperationCanceledException) { }
+        catch (Exception) { if (!_disposed && version == _version) _error = "Не удалось восстановить сверку. Обновите страницу."; }
+        _initialized = true;
+        if (!_disposed) StateHasChanged();
+    }
+    private void ProfileChanged(object? sender, Guid? id) => _ = InvokeAsync(async () => { _error = null; await InitializeSessionAsync(); });
+    private void SourcesChanged() => StateHasChanged();
+    private async Task StartAsync()
+    {
+        if (_scope is null || _left?.Ready != true || _right?.Ready != true) return;
+        var scope = _scope; var version = _version; var session = SessionKey;
+        _busy = true; _error = null;
+        try
+        {
+            var id = await Comparisons.StartAsync(scope, _left.Source!.Id, _left.Options, _right.Source!.Id, _right.Options, _comparisonMode, _lifetime.Token);
+            await JavaScript.InvokeVoidAsync("crptWorkbench.comparisonSession.write", session, id.ToString());
+            if (_disposed || version != _version) return;
+            var status = await Comparisons.GetAsync(scope, id, _lifetime.Token);
+            if (_disposed || version != _version) return;
+            _status = status;
+            if (_status?.State == "Completed") await SelectGroupAsync(_group);
+        }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or FormatException) { if (version == _version) _error = ex.Message; }
+        catch (OperationCanceledException) { }
+        catch (Exception) { if (version == _version) _error = "Не удалось запустить сверку. Повторите попытку."; }
+        finally { if (version == _version) _busy = false; }
+    }
+    private async Task PollAsync()
+    {
+        try
+        {
+            using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1));
+            while (await timer.WaitForNextTickAsync(_lifetime.Token))
+                await InvokeAsync(async () =>
+                {
+                    if (_scope is null || _status is null || _busy) return;
+                    var scope = _scope; var version = _version; var previous = _status.State;
+                    try
+                    {
+                        var latest = await Comparisons.GetAsync(scope, _status.Id, _lifetime.Token);
+                        if (_disposed || version != _version) return;
+                        _status = latest;
+                        if (latest is null) { _error = "Временная сверка больше недоступна. Загрузите списки заново."; _rows.Clear(); }
+                        else if (latest.State == "Completed" && previous != "Completed") await SelectGroupAsync(_group);
+                    }
+                    catch (OperationCanceledException) { }
+                    catch (Exception) { if (version == _version) _error = "Не удалось обновить состояние сверки."; }
+                    if (!_disposed) StateHasChanged();
+                });
+        }
+        catch (OperationCanceledException) { }
+    }
+    private async Task SelectGroupAsync(ComparisonGroup group)
+    {
+        _group = group; _rows.Clear(); _cursor = null;
+        await LoadPageAsync(false);
+    }
+    private Task LoadMoreAsync() => LoadPageAsync(true);
+    private async Task LoadPageAsync(bool append)
+    {
+        if (_scope is null || _status?.State != "Completed") return;
+        var version = _version; var group = _group;
+        _loading = true;
+        try
+        {
+            var page = await Comparisons.PageAsync(_scope, _status.Id, group, append ? _cursor : null, _lifetime.Token);
+            if (_disposed || version != _version || group != _group) return;
+            if (!append) _rows.Clear();
+            _rows.AddRange(page.Items); _cursor = page.NextCursor;
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception) { if (version == _version) _error = "Не удалось прочитать результат сверки."; }
+        finally { if (version == _version) _loading = false; }
+    }
+    private string DownloadUrl(bool csv) => _scope is null || _status is null ? "#" : "/list-comparison-download?ticket=" + Uri.EscapeDataString(Downloads.Issue(_scope, _status.Id, _group, csv));
+    private async Task CancelAsync()
+    {
+        if (_scope is null || _status is null) return;
+        var scope = _scope; var id = _status.Id; var version = _version;
+        _busy = true;
+        try { await Comparisons.CancelAsync(scope, id, _lifetime.Token); var status = await Comparisons.GetAsync(scope, id, _lifetime.Token); if (!_disposed && version == _version) _status = status; }
+        catch (OperationCanceledException) { }
+        catch (Exception) { if (version == _version) _error = "Не удалось отменить сверку. Повторите попытку."; }
+        finally { if (version == _version) _busy = false; }
+    }
+    private async Task ClearAsync()
+    {
+        if (_scope is null || _status is null) return;
+        var scope = _scope; var id = _status.Id; var version = ++_version; var session = SessionKey;
+        _busy = true;
+        try
+        {
+            await Comparisons.ClearAsync(scope, id, _lifetime.Token);
+            await JavaScript.InvokeVoidAsync("crptWorkbench.comparisonSession.write", session, (string?)null);
+            if (_disposed || version != _version) return;
+            _status = null; _rows.Clear(); _cursor = null; _left = null; _right = null; _error = null;
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception) { if (version == _version) _error = "Не удалось очистить сверку. Повторите попытку."; }
+        finally { if (version == _version) _busy = false; }
+    }
+    public async ValueTask DisposeAsync()
+    {
+        _disposed = true; _version++; Workbench.ProfileChanged -= ProfileChanged;
+        await _lifetime.CancelAsync();
+        if (_poll is not null) try { await _poll; } catch (OperationCanceledException) { }
+        _lifetime.Dispose();
+    }
+    private sealed record BrowserSession(string TabId, string? JobId);
+}

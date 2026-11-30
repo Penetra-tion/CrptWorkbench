@@ -54,7 +54,9 @@ public static class AggregationTreeResponseReader
                 case "errorcode":
                 case "errormessage":
                     if (!wrapperFields.Add(name)) throw InvalidResponse();
-                    if (!string.IsNullOrEmpty(Scalar(value))) item.NotFound = true;
+                    var errorValue = Scalar(value);
+                    if (name.Equals("errorcode", StringComparison.OrdinalIgnoreCase)) item.ErrorCode = errorValue;
+                    if (!string.IsNullOrEmpty(errorValue)) item.NotFound = true;
                     break;
                 default:
                     await Skip(reader, value, ct);
@@ -73,7 +75,7 @@ public static class AggregationTreeResponseReader
         if (error is null && item.ChildCount > 0)
             await children.ReplayAsync(item.Code, sink, ct);
         await sink.AddNodeAsync(new(item.Code, item.Cis, error is null ? item.Parent : null, type, item.Status,
-            item.ChildrenKnown, item.ChildCount, error), ct);
+            item.ChildrenKnown, item.ChildCount, error) { ErrorCode = item.ErrorCode }, ct);
     }
 
     private static async Task ReadInfo(TokenReader reader, Item item, ChildSpool writer, CancellationToken ct)
@@ -153,7 +155,7 @@ public static class AggregationTreeResponseReader
     private static InvalidDataException InvalidResponse() => new("Ответ о составе агрегации неполон или неоднозначен.");
     private sealed class Item
     {
-        public string? Code, Cis, Parent, Type, GeneralType, Status;
+        public string? Code, Cis, Parent, Type, GeneralType, Status, ErrorCode;
         public bool ChildrenKnown, InvalidChild, NotFound;
         public long ChildCount;
     }

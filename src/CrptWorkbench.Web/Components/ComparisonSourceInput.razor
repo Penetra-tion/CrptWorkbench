@@ -1,0 +1,134 @@
+@inject ListComparisonService Comparisons
+@inject IJSRuntime JavaScript
+@implements IDisposable
+
+<section class="panel comparison-source" aria-label="@($"Список {Side}")">
+    <h2>Список @Side</h2>
+    <div class="view-switch" role="group" aria-label="@($"Источник списка {Side}")">
+        <button type="button" class="@(_textMode ? "active" : null)" disabled="@(Disabled || Busy)" @onclick="() => ChangeMode(true)">Вставить текст</button>
+        <button type="button" class="@(!_textMode ? "active" : null)" disabled="@(Disabled || Busy)" @onclick="() => ChangeMode(false)">Загрузить файл</button>
+    </div>
+    @if (_textMode)
+    {
+        <label>Коды списка @Side<textarea id="@_textId" rows="7" disabled="@(Disabled || Busy)" placeholder="Одна запись на строку"></textarea></label>
+        <button class="button ghost" disabled="@(Disabled || Busy)" @onclick="PrepareTextAsync">Прочитать список @Side</button>
+    }
+    else
+    {
+        <label>Файл списка @Side<InputFile OnChange="UploadAsync" accept=".txt,.csv,.xlsx" disabled="@(Disabled || Busy)" /></label>
+    }
+    @if (Busy) { <p class="muted" role="status">Чтение источника…</p> }
+    @if (_error is not null) { <p class="error-text" role="alert">@_error</p> }
+    @if (Source is not null)
+    {
+        <p class="muted">Источник: @Source.Name</p>
+        @if (Source.Format == "xlsx")
+        {
+            <label>Лист списка @Side<select value="@Options.Sheet" disabled="@(Disabled || Busy)" @onchange="SheetChangedAsync">@foreach (var sheet in _inspection?.Sheets ?? []) { <option value="@sheet">@sheet</option> }</select></label>
+        }
+        @if (Source.Format == "csv")
+        {
+            <label>Разделитель списка @Side<select value="@Options.Delimiter.ToString()" disabled="@(Disabled || Busy)" @onchange="DelimiterChangedAsync"><option value=";">Точка с запятой (;)</option><option value=",">Запятая (,)</option></select></label>
+        }
+        @if (Source.Format is "csv" or "xlsx")
+        {
+            <label>Столбец списка @Side<select value="@Options.Column" disabled="@(Disabled || Busy)" @onchange="ColumnChangedAsync">@foreach (var col in _inspection?.Columns ?? []) { <option value="@col.Number">@col.Label</option> }</select></label>
+            <label>Номер столбца списка @Side<input type="number" min="1" max="16384" value="@Options.Column" disabled="@(Disabled || Busy)" @onchange="ColumnChangedAsync" /><small class="muted">Можно указать столбец, которого нет в первых строках предпросмотра.</small></label>
+            <label class="checkbox-field"><input type="checkbox" checked="@Options.SkipHeader" disabled="@(Disabled || Busy)" @onchange="HeaderChangedAsync" /><span>Пропустить первую строку (заголовок)</span></label>
+        }
+        @if (_inspection is not null)
+        {
+            <details open><summary>Первые 20 записей списка @Side</summary>
+                @if (_inspection.Preview.Count == 0) { <p class="muted">Список пуст.</p> }
+                else { <ol class="comparison-preview">@foreach (var value in _inspection.Preview) { <li><code>@Visible(value)</code></li> }</ol> }
+            </details>
+        }
+    }
+</section>
+
+@code {
+    [Parameter, EditorRequired] public ComparisonScope Scope { get; set; } = default!;
+    [Parameter] public string Side { get; set; } = "А";
+    [Parameter] public bool Disabled { get; set; }
+    [Parameter] public EventCallback OnChanged { get; set; }
+    public ComparisonSource? Source { get; private set; }
+    public ComparisonSourceOptions Options { get; private set; } = new();
+    public bool Ready => Source is not null && _inspection is not null && _error is null && !Busy;
+    public bool Busy { get; private set; }
+    private bool _textMode = true;
+    private string _textId = "comparison-text-" + Guid.NewGuid().ToString("N");
+    private string? _error;
+    private ComparisonInspection? _inspection;
+    private DotNetObjectReference<ComparisonSourceInput>? _reference;
+    private int _version;
+    private bool _disposed;
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!_textMode) return;
+        _reference ??= DotNetObjectReference.Create(this);
+        try { await JavaScript.InvokeVoidAsync("crptWorkbench.trackComparisonText", _textId, _reference); }
+        catch (JSDisconnectedException) { }
+    }
+    private static string Visible(string text) => text.Replace("\u001d", "⟨GS⟩", StringComparison.Ordinal);
+
+    private async Task ChangeMode(bool text)
+    {
+        if (Busy || Disabled) return;
+        _version++;
+        _textMode = text; Source = null; _inspection = null; _error = null;
+        await OnChanged.InvokeAsync();
+    }
+    [JSInvokable] public async Task ComparisonTextChanged() { if (_disposed || Busy || Disabled) return; _version++; Source = null; _inspection = null; _error = null; await OnChanged.InvokeAsync(); StateHasChanged(); }
+    private async Task PrepareTextAsync()
+    {
+        await PrepareAsync(async () =>
+        {
+            await using var reference = await JavaScript.InvokeAsync<IJSStreamReference>("crptWorkbench.readText", _textId);
+            await using var stream = await reference.OpenReadStreamAsync(512L * 1024 * 1024);
+            return await Comparisons.UploadAsync(Scope, $"Список {Side}.txt", stream);
+        });
+    }
+    private async Task UploadAsync(InputFileChangeEventArgs args)
+    {
+        await PrepareAsync(async () =>
+        {
+            await using var stream = args.File.OpenReadStream(512L * 1024 * 1024);
+            return await Comparisons.UploadAsync(Scope, args.File.Name, stream);
+        });
+    }
+    private async Task PrepareAsync(Func<Task<ComparisonSource>> upload)
+    {
+        var version = ++_version;
+        Busy = true; Source = null; _inspection = null; _error = null;
+        await OnChanged.InvokeAsync();
+        try
+        {
+            var source = await upload();
+            if (_disposed || version != _version) return;
+            Source = source; Options = new(Source.Format);
+            var inspection = await Comparisons.InspectAsync(Scope, Source.Id, Options);
+            if (_disposed || version != _version) return;
+            _inspection = inspection;
+            _error = _inspection.Error;
+            if (Source.Format == "xlsx" && _inspection.Sheets.Count > 0) Options = Options with { Sheet = _inspection.Sheets[0] };
+        }
+        catch (Exception ex) when (ex is IOException or FormatException or ArgumentException or InvalidOperationException) { if (!_disposed && version == _version) _error = ex.Message; }
+        catch (Exception) { if (!_disposed && version == _version) _error = "Не удалось прочитать источник. Повторите загрузку."; }
+        finally { if (!_disposed && version == _version) { Busy = false; await OnChanged.InvokeAsync(); } }
+    }
+    private async Task InspectAsync()
+    {
+        if (Source is null) return;
+        var version = ++_version;
+        Busy = true; _error = null; await OnChanged.InvokeAsync();
+        try { var inspection = await Comparisons.InspectAsync(Scope, Source.Id, Options); if (!_disposed && version == _version) { _inspection = inspection; _error = _inspection.Error; } }
+        catch (Exception ex) when (ex is IOException or FormatException or ArgumentException or InvalidOperationException) { if (!_disposed && version == _version) { _error = ex.Message; _inspection = null; } }
+        catch (Exception) { if (!_disposed && version == _version) { _error = "Не удалось прочитать выбранный столбец."; _inspection = null; } }
+        finally { if (!_disposed && version == _version) { Busy = false; await OnChanged.InvokeAsync(); } }
+    }
+    private Task SheetChangedAsync(ChangeEventArgs e) { Options = Options with { Sheet = e.Value?.ToString(), Column = 1 }; return InspectAsync(); }
+    private Task ColumnChangedAsync(ChangeEventArgs e) { if (int.TryParse(e.Value?.ToString(), out var column)) Options = Options with { Column = column }; return InspectAsync(); }
+    private Task DelimiterChangedAsync(ChangeEventArgs e) { Options = Options with { Delimiter = e.Value?.ToString() == "," ? ',' : ';', Column = 1 }; return InspectAsync(); }
+    private Task HeaderChangedAsync(ChangeEventArgs e) { Options = Options with { SkipHeader = e.Value is true }; return InspectAsync(); }
+    public void Dispose() { _disposed = true; _version++; _reference?.Dispose(); }
+}

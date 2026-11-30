@@ -4,10 +4,12 @@
 @inject FavoriteProductGroupService FavoriteGroups
 @inject PackageDocumentTracker DocumentTracker
 @inject WorkbenchContext Workbench
+@inject SessionJobPages SessionJobs
 @inject IJSRuntime JavaScript
 @inject IOptions<CrptIntegrationOptions> IntegrationOptions
 
 <PageTitle>Корректировка сведений о кодах — CRPT Workbench</PageTitle>
+<JobSessionNotice FromHistory="@(RequestedJob is not null)" />
 <a class="operations-back" href="/operations"><span aria-hidden="true">←</span><span>Все операции</span></a>
 <div class="page-heading"><div><span class="eyebrow">Операции</span><h1>Корректировка сведений о кодах</h1></div></div>
 <div class="correction-page">
@@ -83,8 +85,8 @@
 010460000000000021CORRECT000004</pre></details>
     }
     <label for="correction-text">Список кодов</label>
-    <FileTextInput ZoneId="correction-file-drop" FileId="correction-file" Disabled="@_busy" OnFileChange="ReadFileAsync">
-        <textarea id="correction-text" rows="7" spellcheck="false" disabled="@_busy" placeholder="Один код на строку"></textarea>
+    <FileTextInput ZoneId="correction-file-drop" FileId="correction-file" Disabled="@(_busy || _module is null)" OnFileChange="ReadFileAsync">
+        <textarea id="correction-text" rows="7" spellcheck="false" disabled="@(_busy || _module is null)" placeholder="Один код на строку"></textarea>
     </FileTextInput>
     <TraceXSqlImport Columns="1" MaxBytes="9000000" Disabled="@_busy" OnApply="ApplyTraceXAsync" />
     <div class="actions"><button class="button ghost" disabled="@_busy" @onclick="ReadTextAsync">Загрузить список</button></div>

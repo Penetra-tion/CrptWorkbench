@@ -14,6 +14,25 @@ namespace CrptWorkbench.Tests;
 public sealed class ResultPresentationTests
 {
     [Fact]
+    public async Task SgtinFallbackShowsCanonicalAndOriginalCodeAndSurvivesSerialization()
+    {
+        const string raw = "046000000000005ABCDE";
+        const string full = "0104600000000000215ABCDE";
+        var body = System.Text.Json.JsonSerializer.Serialize(new[]
+        {
+            new CodeInfoItem(new CisInfo { RequestedCis = full, Cis = full, Status = "INTRODUCED" }) { OriginalCode = raw }
+        }, new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web));
+        var html = await Render<CodeInfoResultView>(CodeInfoResults.Parse(body)!);
+        Assert.Contains("Найден после добавления 01/21", html);
+        Assert.Contains(raw, html);
+        Assert.Contains(full, html);
+        Assert.Equal(full, BulkCodeInfoSelection.CopyCodes(CodeInfoResults.Parse(body)!.Items));
+        var legacy = CodeInfoResults.Parse("[{\"cisInfo\":{\"requestedCis\":\"legacy-code\"}}]")!;
+        Assert.Null(Assert.Single(legacy.Items).OriginalCode);
+        Assert.DoesNotContain("Найден после добавления", await Render<CodeInfoResultView>(legacy));
+    }
+
+    [Fact]
     public async Task BulkSummaryShowsShipmentSeparatelyFromLifecycleStatus()
     {
         await using var services = new ServiceCollection().AddLogging().BuildServiceProvider();

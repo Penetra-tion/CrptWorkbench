@@ -86,78 +86,100 @@ public sealed class AggregationTreeJobProcessor(IAggregationTreeRepository jobs,
 
     private async Task<int> Fetch(AggregationTreeJob job, CrptProfile profile, AggregationFetchBatch batch, Func<bool> denied, CancellationToken ct)
     {
-        try
+        var sink = new Sink(jobs, job.Id, batch.Id);
+        async Task<int> Read(string[] codes)
         {
+            var responseId = Guid.NewGuid();
             var request = new IntegrationRequest(TrueApiAggregationTreeHandler.OperationId, "POST",
                 client.BaseAddress.AbsoluteUri.TrimEnd('/') + "/cises/info",
                 new Dictionary<string, string> { ["Accept"] = "application/json", ["Content-Type"] = "application/json", ["X-Correlation-Id"] = job.Id.ToString("N") },
-                JsonSerializer.Serialize(batch.Codes), job.Id.ToString("N"), new(profile.Id, profile.Inn, profile.CertificateThumbprint))
+                JsonSerializer.Serialize(codes), job.Id.ToString("N"), new(profile.Id, profile.Inn, profile.CertificateThumbprint))
             {
                 CanDispatchAsync = async token => !denied() && await CanDispatch(job, token),
                 BeforeDispatchAsync = async token =>
                 {
-                    if (denied() || !await CanDispatch(job, token)) throw new OperationCanceledException(token);
+                    if (denied() || !await CanDispatch(job, token)) throw new ApiDispatchNotStartedException(new OperationCanceledException(token));
                 }
             };
-            for (var attempt = 0; attempt < 3; attempt++)
+            try
             {
-                if (denied() || !await CanDispatch(job, ct)) { await jobs.ResetBatchAsync(job.Id, batch, ct); return 0; }
-                int status;
-                await using (var response = files.CreateResponse(job.Id, batch.Id))
+                for (var attempt = 0; attempt < 3; attempt++)
                 {
-                    IntegrationExchange exchange;
-                    try { exchange = await client.ExecuteToStreamAsync(request, response, ct); }
-                    catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-                    catch (Exception exception) when (ApiDispatchNotStartedException.IsPresent(exception))
+                    if (denied() || !await CanDispatch(job, ct)) return 0;
+                    await using var response = files.CreateResponse(job.Id, responseId);
+                    var exchange = await client.ExecuteToStreamAsync(request, response, ct);
+                    if (exchange.StatusCode == 429 && attempt < 2)
                     {
-                        if (!denied()) await jobs.TransitionAsync(job.ProfileId, job.Id, options.Mode,
-                            ["Queued", "Running"], "PauseRequested",
-                            "Запрос не был отправлен. Проверьте подключение и продолжите задание вручную.", ct);
-                        await jobs.ResetBatchAsync(job.Id, batch, ct);
-                        return 0;
-                    }
-                    catch (IOException) { throw; }
-                    catch (Exception)
-                    {
-                        await jobs.PublishAsync(job.Id, batch, "Не удалось получить сведения по партии кодов.", ct);
-                        return 502;
-                    }
-                    status = exchange.StatusCode;
-                    if (status == 429 && attempt < 2)
-                    {
-                        if (!await ApiReadRetry.WaitAsync(exchange.ResponseHeaders, attempt, ct, async token => !denied() && await CanDispatch(job, token)))
-                        {
-                            await jobs.ResetBatchAsync(job.Id, batch, ct);
-                            return 0;
-                        }
+                        if (!await ApiReadRetry.WaitAsync(exchange.ResponseHeaders, attempt, ct,
+                            async token => !denied() && await CanDispatch(job, token))) return 0;
                         continue;
                     }
-                    if (status is >= 200 and < 300 or 404)
+                    if (exchange.StatusCode is >= 200 and < 300 or 404)
                     {
                         response.Position = 0;
-                        try
-                        {
-                            var sink = new Sink(jobs, job.Id, batch.Id);
-                            await AggregationTreeResponseReader.ReadAsync(response, batch.Codes.ToHashSet(StringComparer.Ordinal), sink, ct);
-                            await sink.FlushAsync(ct);
-                            await jobs.PublishAsync(job.Id, batch, null, ct);
-                        }
-                        catch (InvalidDataException) { await jobs.PublishAsync(job.Id, batch, "Некорректный или неоднозначный ответ по партии кодов.", ct); }
+                        await AggregationTreeResponseReader.ReadAsync(response, codes.ToHashSet(StringComparer.Ordinal), sink, ct);
                     }
-                    else await jobs.PublishAsync(job.Id, batch, $"Сервис вернул HTTP {status}.", ct);
+                    return exchange.StatusCode;
                 }
+                return 429;
+            }
+            finally { files.DeleteResponse(job.Id, responseId); }
+        }
+        try
+        {
+            var status = await Read(batch.Codes.ToArray());
+            if (status is >= 200 and < 300 or 404)
+            {
+                var retry = new Dictionary<string, string>(StringComparer.Ordinal);
+                foreach (var node in sink.Nodes.Values.ToArray())
+                    if (node.ErrorCode == "404" && MarkingCodeInput.TryAddApplicationIdentifiers(node.Code) is { } candidate)
+                        retry[node.Code] = candidate;
+                var candidates = retry.Values.Where(c => !sink.Nodes.ContainsKey(c)).Distinct(StringComparer.Ordinal).ToArray();
+                if (candidates.Length > 0)
+                {
+                    status = await Read(candidates);
+                    if (status is >= 200 and < 300 or 404)
+                        if (candidates.Any(code => !sink.Nodes.TryGetValue(code, out var node) ||
+                            (node.Error is not null && node.ErrorCode != "404")))
+                            throw new InvalidDataException("Дополнительный ответ неполон или содержит ошибку.");
+                }
+                if (status is >= 200 and < 300 or 404)
+                {
+                    var aliases = retry.Where(x => sink.Nodes.TryGetValue(x.Value, out var node) && node.Error is null)
+                        .Select(x => new AggregationCodeAlias(x.Key, x.Value)).ToArray();
+                    foreach (var alias in aliases) sink.Nodes.Remove(alias.OriginalCode);
+                    await sink.FlushAsync(ct);
+                    if (aliases.Length > 0) await jobs.StageAliasesAsync(job.Id, batch.Id, aliases, ct);
+                    await jobs.PublishAsync(job.Id, batch, null, ct);
+                    return status;
+                }
+            }
+            if (status == 0 || status is 401 or 403)
+            {
+                await jobs.ResetBatchAsync(job.Id, batch, ct);
                 return status;
             }
-            return 429;
+            await jobs.PublishAsync(job.Id, batch, $"Сервис вернул HTTP {status}.", ct);
+            return status;
         }
+        catch (AggregationAliasPendingException)
+        { await jobs.ResetBatchAsync(job.Id, batch, CancellationToken.None); return 0; }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         { await jobs.ResetBatchAsync(job.Id, batch, CancellationToken.None); throw; }
+        catch (Exception exception) when (ApiDispatchNotStartedException.IsPresent(exception))
+        {
+            if (!denied()) await jobs.TransitionAsync(job.ProfileId, job.Id, options.Mode,
+                ["Queued", "Running"], "PauseRequested", "Запрос не был отправлен. Проверьте подключение и продолжите задание вручную.", ct);
+            await jobs.ResetBatchAsync(job.Id, batch, ct);
+            return 0;
+        }
+        catch (InvalidDataException)
+        { await jobs.PublishAsync(job.Id, batch, "Некорректный или неоднозначный ответ по партии кодов.", ct); return 502; }
         catch (IOException)
         { await jobs.ResetBatchAsync(job.Id, batch, CancellationToken.None); throw; }
-        catch (Exception) { await jobs.ResetBatchAsync(job.Id, batch, CancellationToken.None); throw; }
-        finally { files.DeleteResponse(job.Id, batch.Id); }
+        catch (Exception)
+        { await jobs.PublishAsync(job.Id, batch, "Не удалось получить сведения по партии кодов.", ct); return 502; }
     }
-
     private async Task ImportPortion(AggregationTreeJob job, CancellationToken ct)
     {
         await using var source = files.OpenRead(job.Id, job.SourceOffset);
@@ -199,16 +221,16 @@ public sealed class AggregationTreeJobProcessor(IAggregationTreeRepository jobs,
 
     private sealed class Sink(IAggregationTreeRepository repository, Guid jobId, Guid batchId) : IAggregationTreeResponseSink
     {
-        private readonly List<AggregationResponseNode> _nodes = new(1000);
+        public Dictionary<string, AggregationResponseNode> Nodes { get; } = new(StringComparer.Ordinal);
         public async ValueTask AddChildrenAsync(string code, IReadOnlyList<string> children, CancellationToken cancellationToken) =>
             await repository.StageChildrenAsync(jobId, batchId, code, children, cancellationToken);
         public ValueTask AddNodeAsync(AggregationResponseNode node, CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            _nodes.Add(node);
+            Nodes.Add(node.Code, node);
             return ValueTask.CompletedTask;
         }
-        public Task FlushAsync(CancellationToken cancellationToken) => repository.StageNodesAsync(jobId, batchId, _nodes, cancellationToken);
+        public Task FlushAsync(CancellationToken cancellationToken) => repository.StageNodesAsync(jobId, batchId, Nodes.Values.ToArray(), cancellationToken);
     }
 
     // Bounded invalid-line retention, exact byte offsets and strict UTF-8 allow good rows after a bad row.

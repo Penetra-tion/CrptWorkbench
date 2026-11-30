@@ -4,9 +4,11 @@ using System.Reflection;
 using CrptWorkbench.Application;
 using CrptWorkbench.Domain;
 using CrptWorkbench.Infrastructure;
+using CrptWorkbench.Web;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Migrations;
+using Microsoft.JSInterop;
 using Xunit;
 
 namespace CrptWorkbench.Tests;
@@ -100,7 +102,7 @@ public sealed class AggregationJobTests
     }
 
     [Fact]
-    public async Task OpeningOldHistoryJobDoesNotSkipInterveningJobPages()
+    public async Task OpeningOldHistoryJobIsIsolatedAndReturningToCurrentViewPreservesSessionPaging()
     {
         await using var f = await Fixture.CreateAsync();
         var ids = new List<Guid>();
@@ -109,11 +111,19 @@ public sealed class AggregationJobTests
             var id = Guid.NewGuid(); ids.Add(id);
             await f.Repository.CreateAsync(id, f.Profile.Id, CrptIntegrationMode.Mock, $"job-{i}", 1, Ct);
         }
+        await using (var db = f.Factory.CreateDbContext())
+            await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE AggregationTreeJobs SET State='Completed' WHERE ProfileId={f.Profile.Id.ToString("D")}", Ct);
+        var session = new WorkbenchTabSession(new JobSessionStorage());
+        var pages = new SessionJobPages(session, new BackgroundJobService(new BackgroundJobRepository(f.Factory), () => f.Options.Mode), f.Options);
+        await pages.InitializeAsync();
+        // The old job belongs only to history; the following 200 completed jobs belong to this tab.
+        await session.RememberAsync(f.Profile.Id, CrptIntegrationMode.Mock, BackgroundJobKind.AggregationTree, ids.Skip(1));
         var component = new CrptWorkbench.Web.Components.AggregationTreeJobs();
         var type = component.GetType();
         const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
         type.GetProperty("OpenJobId", flags)!.SetValue(component, ids[0]);
         type.GetProperty("Jobs", flags)!.SetValue(component, f.Service);
+        type.GetProperty("SessionJobs", flags)!.SetValue(component, pages);
         type.GetProperty("Workbench", flags)!.SetValue(component, new WorkbenchContext { ProfileId = f.Profile.Id });
         async Task Call(string name) => await (Task)type.GetMethod(name, flags)!.Invoke(component, null)!;
         try
@@ -121,12 +131,32 @@ public sealed class AggregationJobTests
             await Call("RefreshAsync");
             await Call("OnParametersSetAsync");
             var visible = (List<AggregationTreeJob>)type.GetField("_jobs", flags)!.GetValue(component)!;
-            Assert.Equal(101, visible.Count); // The newest 100 plus one old job opened from history.
+            Assert.Equal(ids[0], Assert.Single(visible).Id);
+            Assert.DoesNotContain(ids[0], session.Ids(f.Profile.Id, CrptIntegrationMode.Mock, BackgroundJobKind.AggregationTree));
+            Assert.False((bool)type.GetField("_hasMore", flags)!.GetValue(component)!);
+            type.GetProperty("OpenJobId", flags)!.SetValue(component, null);
+            await Call("OnParametersSetAsync");
+            Assert.Equal(100, visible.Count);
+            Assert.DoesNotContain(visible, job => job.Id == ids[0]);
             await Call("LoadMorePageAsync");
-            Assert.Equal(201, visible.Count);
-            Assert.Equal(ids.Order(), visible.Select(j => j.Id).Order());
+            Assert.Equal(200, visible.Count);
+            Assert.Equal(ids.Skip(1).Order(), visible.Select(j => j.Id).Order());
+            Assert.False((bool)type.GetField("_hasMore", flags)!.GetValue(component)!);
         }
         finally { await component.DisposeAsync(); }
+    }
+
+    private sealed class JobSessionStorage : IJSRuntime
+    {
+        private string? _value;
+        public ValueTask<TValue> InvokeAsync<TValue>(string identifier, object?[]? args) => InvokeAsync<TValue>(identifier, default, args);
+        public ValueTask<TValue> InvokeAsync<TValue>(string identifier, CancellationToken cancellationToken, object?[]? args)
+        {
+            if (identifier == "crptWorkbench.jobSession.read") return ValueTask.FromResult((TValue)(object?)_value!);
+            if (identifier != "crptWorkbench.jobSession.write") throw new NotSupportedException(identifier);
+            _value = (string)args![0]!;
+            return ValueTask.FromResult(default(TValue)!);
+        }
     }
 
     [Fact]
@@ -541,6 +571,122 @@ public sealed class AggregationJobTests
         Assert.All(lines, line => Assert.EndsWith("\t" + root, line));
     }
 
+    [Fact]
+    public async Task MissingSgtinResolvesToCanonicalNodeAndExportsWithoutAliasEdge()
+    {
+        await using var f = await Fixture.CreateAsync();
+        const string raw = "04600000000000ABCDEF";
+        const string canonical = "010460000000000021ABCDEF";
+        var client = new AggregationTreeTests.FakeClient((r, _) => Task.FromResult(
+            AggregationTreeTests.Response(r, Codes(r).Select(c => c == canonical ? Node(c) :
+                new CodeInfoItem(new CisInfo { RequestedCis = c, Cis = c }, "404", "КИ не найден")))));
+        var job = await f.RunAsync(client, raw + "\n" + canonical);
+        var saved = await f.GetAsync(job);
+        Assert.Equal("Completed", saved.State);
+        Assert.Equal(1, saved.NodesTotal);
+        var node = Assert.Single((await f.Service.NodesAsync(f.Profile.Id, job.Id, cancellationToken: Ct)).Items);
+        Assert.Equal(canonical, node.Code);
+        Assert.Equal(canonical + "\r\n", Encoding.UTF8.GetString((await f.ExportAsync(job, new())).Bytes));
+        Assert.Contains(client.Requests, r => Codes(r).Contains(raw));
+    }
+    [Fact]
+    public async Task MissingSgtinMakesOneAdditionalStreamLookupAndSurvivesReopen()
+    {
+        await using var f = await Fixture.CreateAsync();
+        const string raw = "04600000000000ABCDEF";
+        const string canonical = "010460000000000021ABCDEF";
+        var client = new AggregationTreeTests.FakeClient((r, _) => Task.FromResult(
+            AggregationTreeTests.Response(r, Codes(r).Select(c => c == canonical ? Node(c) :
+                new CodeInfoItem(new CisInfo { RequestedCis = c, Cis = c }, "404", "КИ не найден")))));
+        var job = await f.RunAsync(client, raw);
+        Assert.Equal(2, client.Requests.Count);
+        Assert.Equal("Completed", (await f.GetAsync(job)).State);
+        var reopened = new AggregationTreeRepository(f.Factory, f.Files);
+        var node = Assert.Single((await reopened.NodesAsync(job.Id, null, null, Ct)).Items);
+        Assert.Equal(canonical, node.Code);
+        Assert.Equal(raw, node.OriginalCode);
+        Assert.Equal(1, (await f.GetAsync(job)).NodesLoaded);
+    }
+
+    [Theory]
+    [InlineData("403", 1)]
+    [InlineData("404", 2)]
+    public async Task MissingSgtinDoesNotTreatOtherItemErrorsAsNotFound(string errorCode, int requests)
+    {
+        await using var f = await Fixture.CreateAsync();
+        const string raw = "04600000000000ABCDEF";
+        var client = new AggregationTreeTests.FakeClient((r, _) => Task.FromResult(
+            AggregationTreeTests.Response(r, Codes(r).Select(c =>
+                new CodeInfoItem(new CisInfo { RequestedCis = c, Cis = c }, errorCode, "Unavailable")))));
+        var job = await f.RunAsync(client, raw);
+        Assert.Equal(requests, client.Requests.Count);
+        Assert.Equal("Partial", (await f.GetAsync(job)).State);
+        Assert.Equal(raw, Assert.Single((await f.Service.NodesAsync(f.Profile.Id, job.Id, cancellationToken: Ct)).Items).Code);
+    }
+    [Fact]
+    public async Task AliasMigrationPreservesPopulatedPreviousSchema()
+    {
+        await using var f = await Fixture.CreateAsync(migrate: false);
+        await using (var db = f.Factory.CreateDbContext())
+            await db.GetService<IMigrator>().MigrateAsync("20261111160000_AddPackageDocumentCount", Ct);
+        await f.Profiles.UpsertAsync(f.Profile, Ct);
+        var job = await f.PrepareAsync(Code(1));
+        await using (var db = f.Factory.CreateDbContext()) await db.Database.MigrateAsync(Ct);
+        Assert.Equal("Ready", (await f.GetAsync(job)).State);
+        Assert.Equal(f.Profile.Name, (await f.Profiles.GetAsync(f.Profile.Id, Ct))!.Name);
+        await f.Service.StartAsync(f.Profile.Id, job.Id, false, Ct);
+        await f.Processor(Graph(Node(Code(1)))).ProcessNextAsync(Ct);
+        Assert.Equal("Completed", (await f.GetAsync(job)).State);
+    }
+
+    [Fact]
+    public async Task AliasPublicationWaitsForCanonicalBatchOwnership()
+    {
+        await using var f = await Fixture.CreateAsync();
+        const string raw = "04600000000000ABCDEF";
+        const string canonical = "010460000000000021ABCDEF";
+        var job = await f.PrepareAsync(raw);
+        await f.Service.StartAsync(f.Profile.Id, job.Id, false, Ct);
+        await f.Repository.ImportAsync(job.Id, job.SourceBytes,
+            Enumerable.Range(1, 1000).Select((n, index) => new AggregationSeed(index + 1, n == 1 ? canonical : "010000000000000021" + n.ToString("D6")))
+                .Append(new AggregationSeed(1001, raw)).ToArray(), Ct);
+        var owner = (await f.Repository.TakeBatchAsync(job.Id, Ct))!;
+        var original = (await f.Repository.TakeBatchAsync(job.Id, Ct))!;
+        Assert.Contains(canonical, owner.Codes);
+        Assert.Contains(raw, original.Codes);
+        await f.Repository.StageNodesAsync(job.Id, original.Id,
+            [new(canonical, canonical, null, "UNIT", "INTRODUCED", true, 0, null)], Ct);
+        await f.Repository.StageAliasesAsync(job.Id, original.Id, [new(raw, canonical)], Ct);
+        await Assert.ThrowsAsync<AggregationAliasPendingException>(() => f.Repository.PublishAsync(job.Id, original, null, Ct));
+        Assert.Equal(1001, (await f.GetAsync(job)).NodesTotal);
+        await f.Repository.ResetBatchAsync(job.Id, original, Ct);
+        await f.Repository.StageNodesAsync(job.Id, owner.Id,
+            owner.Codes.Select(c => new AggregationResponseNode(c, c, null, "UNIT", "INTRODUCED", true, 0, null)).ToArray(), Ct);
+        await f.Repository.PublishAsync(job.Id, owner, null, Ct);
+        await f.Processor(new AggregationTreeTests.FakeClient((r, _) => Task.FromResult(
+            AggregationTreeTests.Response(r, Codes(r).Select(c => c == raw ?
+                new CodeInfoItem(new CisInfo { RequestedCis = c, Cis = c }, "404", "Not found") : Node(c)))))).ProcessNextAsync(Ct);
+        Assert.Equal("Completed", (await f.GetAsync(job)).State);
+        Assert.Equal(1000, (await f.GetAsync(job)).NodesTotal);
+    }
+    [Fact]
+    public async Task LaterParentResponseUsesConfirmedAliasWithoutRecreatingRawNode()
+    {
+        await using var f = await Fixture.CreateAsync();
+        const string raw = "04600000000000ABCDEF";
+        const string canonical = "010460000000000021ABCDEF";
+        const string parent = "000000000000000200";
+        var client = new AggregationTreeTests.FakeClient((r, _) => Task.FromResult(
+            AggregationTreeTests.Response(r, Codes(r).Select(c => c == raw
+                ? new CodeInfoItem(new CisInfo { RequestedCis = c, Cis = c }, "404", "Not found")
+                : c == canonical ? Node(c, parent) : Node(c, children: [raw], type: "BOX")))));
+        var job = await f.RunAsync(client, raw);
+        Assert.Equal("Completed", (await f.GetAsync(job)).State);
+        Assert.Equal(2, (await f.GetAsync(job)).NodesTotal);
+        var children = (await f.Service.NodesAsync(f.Profile.Id, job.Id, parent, cancellationToken: Ct)).Items;
+        Assert.Equal(canonical, Assert.Single(children).Code);
+        Assert.Equal(canonical + "\t" + parent + "\r\n", Encoding.UTF8.GetString((await f.ExportAsync(job, new())).Bytes));
+    }
     private sealed class Fixture : IAsyncDisposable
     {
         public string DirectoryPath { get; } = Path.Combine(Path.GetTempPath(), "crpt-aggregation-job-" + Guid.NewGuid().ToString("N"));

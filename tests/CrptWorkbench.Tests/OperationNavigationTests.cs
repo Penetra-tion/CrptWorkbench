@@ -61,6 +61,7 @@ public sealed class OperationNavigationTests
     [InlineData("/operations", true)]
     [InlineData("/console?operation=some-operation", true)]
     [InlineData("/package-aggregation", true)]
+    [InlineData("/list-comparison", true)]
     [InlineData("/package-transformation", true)]
     [InlineData("/code-correction", true)]
     [InlineData("/special-features", true)]

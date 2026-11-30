@@ -159,9 +159,9 @@ h3 { font-size: .78rem; margin: 1.25rem 0 .55rem; color: var(--muted); text-tran
 .button.primary:hover:not(:disabled) { color: #fff; filter: brightness(1.08); box-shadow: 0 9px 24px color-mix(in srgb, var(--accent) 26%, transparent); }
 .button.ghost { background: transparent; }
 .button:disabled { opacity: .45; cursor: not-allowed; }
-.disclosure-toggle { display: inline-flex; align-items: center; gap: 7px; width: fit-content; max-width: 100%; border: 0; background: transparent; color: var(--accent); font-size: .85rem; font-weight: 700; padding: 4px 0; overflow-wrap: anywhere; list-style: none; }
+.disclosure-toggle { display: flex; align-items: center; gap: .65rem; width: 100%; max-width: 100%; border: 0; background: transparent; color: inherit; font-size: .85rem; font-weight: 700; padding: .65rem; text-align: left; cursor: pointer; overflow-wrap: anywhere; list-style: none; }
 .disclosure-toggle::-webkit-details-marker { display: none; }
-.disclosure-toggle::before { content: "›"; display: inline-grid; place-items: center; width: 10px; color: currentColor; transition: transform .22s ease; }
+.disclosure-toggle::before { content: "▸"; display: inline-grid; place-items: center; width: 10px; flex: 0 0 10px; color: currentColor; transition: transform .22s ease; }
 details[open] > .disclosure-toggle::before, .disclosure-toggle[aria-expanded="true"]::before { transform: rotate(90deg); }
 .disclosure-toggle:hover { color: var(--heading); }
 .disclosure-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 5px; border-radius: 3px; }
@@ -332,6 +332,7 @@ textarea { resize: vertical; font-family: "Cascadia Code", Consolas, monospace; 
 .permit-document-link:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .permit-document-link:disabled { cursor: wait; }
 .expiration-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr)); gap: 8px; }
+.expiration-list > .show-more-control { grid-column: 1 / -1; }
 .detail-card { display: grid; gap: 4px; border: 1px solid var(--line); border-radius: 8px; background: var(--input); padding: 10px 12px; }
 .detail-card strong { color: var(--heading); }
 .detail-card span { overflow-wrap: break-word; }
@@ -430,7 +431,7 @@ th, td { padding: 11px 10px; border-bottom: 1px solid var(--line); }
 }
 
 @media (max-width: 760px) {
-    .shell, .shell.sidebar-collapsed, html.sidebar-initially-collapsed .shell { grid-template-columns: 1fr; }
+    .shell, .shell.sidebar-collapsed, html.sidebar-initially-collapsed .shell { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto 1fr; }
     .sidebar { position: static; width: 100%; height: auto; padding: 12px 14px; }
     .sidebar-head { height: 34px; margin: 0 0 10px; }
     .brand-short, .sidebar-collapsed .brand-short, html.sidebar-initially-collapsed .shell .brand-short { display: none; }
@@ -616,12 +617,12 @@ th, td { padding: 11px 10px; border-bottom: 1px solid var(--line); }
 /* SUZ utilisation uses the shared compact forms and independently expanding lists. */
 .utilisation-page { display: grid; gap: 1rem; }
 .utilisation-page fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
-.utilisation-field { display: grid; align-content: start; gap: .35rem; min-width: 0; }
+.utilisation-field { display: grid; align-content: start; gap: .35rem; min-width: 0; margin: 14px 0; }
 .utilisation-condition { display: flex; flex-wrap: wrap; align-items: end; gap: .5rem; }
 .utilisation-condition label { flex: 1; min-width: 8rem; }
 .utilisation-table .code-value { display: block; max-width: 30rem; overflow-wrap: anywhere; white-space: pre-wrap; }
 .utilisation-table input { min-width: 8rem; max-width: 12rem; }
-.utilisation-job { border-top: 1px solid var(--border); padding-top: .75rem; margin-top: .75rem; }
+.utilisation-job { border-top: 1px solid var(--line); padding-top: .75rem; margin-top: .75rem; }
 .utilisation-job-toggle { display: flex; flex-wrap: wrap; text-align: left; align-items: center; gap: .5rem 1rem; width: 100%; background: transparent; color: inherit; border: 0; padding: .75rem .25rem; cursor: pointer; }
 .utilisation-job-toggle strong { flex: 1 1 15rem; }
 .utilisation-job-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }

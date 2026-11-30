@@ -34,6 +34,7 @@ public sealed class PackageDocumentTrackingTests
         Assert.NotNull(record);
         Assert.Equal(PackageOperationKind.Transformation, record.OperationKind);
         Assert.Null(record.PackageType);
+        Assert.Equal(1, record.PackageCount);
         Assert.Equal("00000000-0000-0000-0000-000000000009", record.DocumentId);
         Assert.Equal("Tracking", record.State);
         Assert.Equal(7, record.PollCount);

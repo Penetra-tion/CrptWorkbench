@@ -1,0 +1,19 @@
+@inject NavigationManager Navigation
+<p class="muted">
+    @if (FromHistory)
+    {
+        <span>Открыто задание из истории. </span><a href="/history?tab=jobs">Все задания в истории</a>
+        <span> · </span><a href="@CurrentJobsUrl">Вернуться к текущим заданиям</a>
+    }
+    else
+    {
+        <span>Задания этой вкладки и незавершённые задания. </span><a href="/history?tab=jobs">Прошлые задания — в истории</a>
+    }
+</p>
+@code {
+    [Parameter] public bool FromHistory { get; set; }
+    private string CurrentJobsUrl => Navigation.GetUriWithQueryParameters(new Dictionary<string, object?>
+    {
+        ["job"] = null, ["bulkJob"] = null, ["aggregationJob"] = null
+    });
+}

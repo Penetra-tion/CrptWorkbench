@@ -105,7 +105,7 @@ public sealed class AggregationTreeRepository(
                 if (changed) await Execute(db, """
                     UPDATE AggregationTreeNodes SET State='Pending',BatchId=NULL WHERE JobId=@p0 AND State='Fetching';
                     DELETE FROM AggregationTreeStageNodes WHERE JobId=@p0;
-                    DELETE FROM AggregationTreeStageEdges WHERE JobId=@p0;
+                    DELETE FROM AggregationTreeStageEdges WHERE JobId=@p0; DELETE FROM AggregationTreeStageAliases WHERE JobId=@p0;
                     """, ct, id);
                 await Execute(db, "COMMIT", ct);
             }
@@ -131,7 +131,7 @@ public sealed class AggregationTreeRepository(
             UPDATE AggregationTreeNodes SET State='Pending',BatchId=NULL WHERE State='Fetching'
               AND JobId IN (SELECT Id FROM AggregationTreeJobs WHERE Mode=@p0);
             DELETE FROM AggregationTreeStageNodes WHERE JobId IN (SELECT Id FROM AggregationTreeJobs WHERE Mode=@p0);
-            DELETE FROM AggregationTreeStageEdges WHERE JobId IN (SELECT Id FROM AggregationTreeJobs WHERE Mode=@p0);
+            DELETE FROM AggregationTreeStageEdges WHERE JobId IN (SELECT Id FROM AggregationTreeJobs WHERE Mode=@p0); DELETE FROM AggregationTreeStageAliases WHERE JobId IN (SELECT Id FROM AggregationTreeJobs WHERE Mode=@p0);
             COMMIT;
             """, ct, (int)mode);
         string? after = null;
@@ -172,7 +172,8 @@ public sealed class AggregationTreeRepository(
                 if (added == 0) continue;
                 if (row.Code is not null)
                 {
-                    node.Parameters[1].Value = row.Code;
+                    await using var resolve = Command(db, "SELECT ResolvedCode FROM AggregationTreeAliases WHERE JobId=@p0 AND OriginalCode=@p1", id, row.Code);
+                    node.Parameters[1].Value = (await resolve.ExecuteScalarAsync(ct) as string) ?? row.Code;
                     await node.ExecuteNonQueryAsync(ct);
                 }
                 else if (row.Error is not null) rejected++;
@@ -248,7 +249,11 @@ public sealed class AggregationTreeRepository(
         await Execute(db, "BEGIN IMMEDIATE", ct);
         try
         {
-            await using var insert = Command(db, "INSERT OR IGNORE INTO AggregationTreeStageEdges(JobId,BatchId,Parent,Child) VALUES(@p0,@p1,@p2,@p3)", jobId, batchId, code, "");
+            await using var insert = Command(db, """
+                INSERT OR IGNORE INTO AggregationTreeStageEdges(JobId,BatchId,Parent,Child) VALUES(@p0,@p1,
+                  COALESCE((SELECT ResolvedCode FROM AggregationTreeAliases WHERE JobId=@p0 AND OriginalCode=@p2),@p2),
+                  COALESCE((SELECT ResolvedCode FROM AggregationTreeAliases WHERE JobId=@p0 AND OriginalCode=@p3),@p3))
+                """, jobId, batchId, code, "");
             foreach (var child in children)
             {
                 ct.ThrowIfCancellationRequested();
@@ -270,7 +275,9 @@ public sealed class AggregationTreeRepository(
         {
             await using var insert = Command(db, """
                 INSERT INTO AggregationTreeStageNodes(JobId,BatchId,Code,Cis,Parent,PackageType,Status,ChildrenKnown,ChildCount,Error)
-                  VALUES(@p0,@p1,@p2,@p3,@p4,@p5,@p6,@p7,@p8,@p9)
+                  VALUES(@p0,@p1,@p2,@p3,
+                    COALESCE((SELECT ResolvedCode FROM AggregationTreeAliases WHERE JobId=@p0 AND OriginalCode=@p4),@p4),
+                    @p5,@p6,@p7,@p8,@p9)
                 """, jobId, batchId, "", null, null, null, null, false, 0L, null);
             foreach (var node in nodes)
             {
@@ -283,6 +290,67 @@ public sealed class AggregationTreeRepository(
         }
         catch { await Execute(db, "ROLLBACK", CancellationToken.None); throw; }
     }
+    public async Task StageAliasesAsync(Guid jobId, Guid batchId, IReadOnlyList<AggregationCodeAlias> aliases, CancellationToken ct)
+    {
+        await using var db = await Open(ct);
+        await Execute(db, "BEGIN IMMEDIATE", ct);
+        try
+        {
+            foreach (var alias in aliases)
+                await Execute(db, "INSERT INTO AggregationTreeStageAliases(JobId,BatchId,OriginalCode,ResolvedCode) VALUES(@p0,@p1,@p2,@p3)", ct,
+                    jobId, batchId, alias.OriginalCode, alias.ResolvedCode);
+            await Execute(db, "COMMIT", ct);
+        }
+        catch { await Execute(db, "ROLLBACK", CancellationToken.None); throw; }
+    }
+
+    private static async Task PublishAliases(SqliteConnection db, Guid jobId, Guid batchId, CancellationToken ct)
+    {
+        var aliases = new List<AggregationCodeAlias>();
+        await using (var command = Command(db, "SELECT OriginalCode,ResolvedCode FROM AggregationTreeStageAliases WHERE JobId=@p0 AND BatchId=@p1", jobId, batchId))
+        await using (var reader = await command.ExecuteReaderAsync(ct))
+            while (await reader.ReadAsync(ct)) aliases.Add(new(reader.GetString(0), reader.GetString(1)));
+        foreach (var alias in aliases)
+        {
+            if (await Scalar(db, "SELECT COUNT(*) FROM AggregationTreeNodes WHERE JobId=@p0 AND Code=@p2 AND State='Fetching' AND BatchId<>@p1", ct,
+                jobId, batchId, alias.ResolvedCode) != 0) throw new AggregationAliasPendingException();
+            if (await Scalar(db, """
+                SELECT COUNT(*) FROM AggregationTreeNodes n JOIN AggregationTreeStageNodes s ON s.JobId=n.JobId AND s.Code=n.Code
+                WHERE n.JobId=@p0 AND s.BatchId=@p1 AND n.Code=@p2 AND n.State='Loaded' AND
+                  (n.Parent IS NOT s.Parent OR n.PackageType IS NOT s.PackageType OR n.Status IS NOT s.Status OR
+                   n.ChildrenKnown<>s.ChildrenKnown OR (n.ChildrenKnown=1 AND EXISTS(
+                     SELECT Child FROM AggregationTreeStageEdges WHERE JobId=@p0 AND BatchId=@p1 AND Parent=@p2
+                     EXCEPT SELECT Child FROM AggregationTreeEdges WHERE JobId=@p0 AND Parent=@p2 AND FromParent=1)) OR
+                   (n.ChildrenKnown=1 AND EXISTS(
+                     SELECT Child FROM AggregationTreeEdges WHERE JobId=@p0 AND Parent=@p2 AND FromParent=1
+                     EXCEPT SELECT Child FROM AggregationTreeStageEdges WHERE JobId=@p0 AND BatchId=@p1 AND Parent=@p2)))
+                """, ct, jobId, batchId, alias.ResolvedCode) != 0)
+                throw new InvalidDataException("Найденный КИ противоречит уже загруженному узлу.");
+            await Execute(db, """
+                INSERT INTO AggregationTreeAliases(JobId,OriginalCode,ResolvedCode) VALUES(@p0,@p2,@p3)
+                  ON CONFLICT(JobId,OriginalCode) DO UPDATE SET ResolvedCode=excluded.ResolvedCode;
+                INSERT INTO AggregationTreeNodes(JobId,Code,Requested,Descend,BatchId)
+                  SELECT JobId,@p3,Requested,Descend,@p1 FROM AggregationTreeNodes WHERE JobId=@p0 AND Code=@p2
+                  ON CONFLICT(JobId,Code) DO UPDATE SET Requested=MAX(Requested,excluded.Requested),Descend=MAX(Descend,excluded.Descend);
+                UPDATE AggregationTreeNodes SET Parent=@p3 WHERE JobId=@p0 AND Parent=@p2;
+                INSERT INTO AggregationTreeEdges(JobId,Parent,Child,FromParent,FromChild,Confirmed)
+                  SELECT JobId,CASE WHEN Parent=@p2 THEN @p3 ELSE Parent END,CASE WHEN Child=@p2 THEN @p3 ELSE Child END,FromParent,FromChild,0
+                  FROM AggregationTreeEdges WHERE JobId=@p0 AND (Parent=@p2 OR Child=@p2)
+                  ON CONFLICT(JobId,Parent,Child) DO UPDATE SET FromParent=MAX(FromParent,excluded.FromParent),FromChild=MAX(FromChild,excluded.FromChild),Confirmed=0;
+                DELETE FROM AggregationTreeEdges WHERE JobId=@p0 AND (Parent=@p2 OR Child=@p2);
+                INSERT OR IGNORE INTO AggregationTreeStageEdges(JobId,BatchId,Parent,Child)
+                  SELECT JobId,BatchId,CASE WHEN Parent=@p2 THEN @p3 ELSE Parent END,CASE WHEN Child=@p2 THEN @p3 ELSE Child END
+                  FROM AggregationTreeStageEdges WHERE JobId=@p0 AND BatchId=@p1 AND (Parent=@p2 OR Child=@p2);
+                DELETE FROM AggregationTreeStageEdges WHERE JobId=@p0 AND BatchId=@p1 AND (Parent=@p2 OR Child=@p2);
+                UPDATE AggregationTreeStageNodes SET Parent=@p3 WHERE JobId=@p0 AND BatchId=@p1 AND Parent=@p2;
+                UPDATE AggregationTreeJobs SET NodesTotal=NodesTotal-(SELECT COUNT(*) FROM AggregationTreeNodes WHERE JobId=@p0 AND Code=@p2),
+                  NodesLoaded=NodesLoaded-(SELECT COUNT(*) FROM AggregationTreeNodes WHERE JobId=@p0 AND Code=@p2 AND State='Loaded'),
+                  NodeErrors=NodeErrors-(SELECT COUNT(*) FROM AggregationTreeNodes WHERE JobId=@p0 AND Code=@p2 AND State='Error') WHERE Id=@p0;
+                DELETE FROM AggregationTreeNodes WHERE JobId=@p0 AND Code=@p2;
+                """, ct, jobId, batchId, alias.OriginalCode, alias.ResolvedCode);
+        }
+    }
+
     public async Task PublishAsync(Guid jobId, AggregationFetchBatch batch, string? error, CancellationToken ct)
     {
         await using var db = await Open(ct);
@@ -291,6 +359,7 @@ public sealed class AggregationTreeRepository(
         {
             if (error is null)
             {
+                await PublishAliases(db, jobId, batch.Id, ct);
                 await Execute(db, """
                     INSERT INTO AggregationTreeEdges(JobId,Parent,Child,FromParent)
                       SELECT JobId,Parent,Child,1 FROM AggregationTreeStageEdges WHERE JobId=@p0 AND BatchId=@p1
@@ -302,7 +371,9 @@ public sealed class AggregationTreeRepository(
                       Parent=s.Parent,PackageType=s.PackageType,Status=s.Status,ChildrenKnown=s.ChildrenKnown,
                       ChildCount=(SELECT COUNT(*) FROM AggregationTreeStageEdges e WHERE e.JobId=@p0 AND e.BatchId=@p1 AND e.Parent=n.Code),
                       Error=s.Error,State=CASE WHEN s.Error IS NULL THEN 'Loaded' ELSE 'Error' END,BatchId=NULL
-                      FROM AggregationTreeStageNodes s WHERE n.JobId=@p0 AND n.BatchId=@p1 AND s.JobId=@p0 AND s.BatchId=@p1 AND n.Code=s.Code;
+                      FROM AggregationTreeStageNodes s WHERE n.JobId=@p0 AND (n.BatchId=@p1 OR (n.State<>'Loaded' AND EXISTS(
+                        SELECT 1 FROM AggregationTreeStageAliases a WHERE a.JobId=@p0 AND a.BatchId=@p1 AND a.ResolvedCode=n.Code))
+                        ) AND s.JobId=@p0 AND s.BatchId=@p1 AND n.Code=s.Code;
                     """, ct, jobId, batch.Id);
             }
             await Execute(db, "UPDATE AggregationTreeNodes SET State='Error',Error=@p2,BatchId=NULL WHERE JobId=@p0 AND BatchId=@p1", ct, jobId, batch.Id, error ?? "Ответ по коду отсутствует.");
@@ -313,7 +384,7 @@ public sealed class AggregationTreeRepository(
         catch { await Execute(db, "ROLLBACK", CancellationToken.None); throw; }
     }
     private static Task<int> ClearStage(SqliteConnection db, Guid jobId, Guid batchId, CancellationToken ct) => Execute(db,
-        "DELETE FROM AggregationTreeStageNodes WHERE JobId=@p0 AND BatchId=@p1; DELETE FROM AggregationTreeStageEdges WHERE JobId=@p0 AND BatchId=@p1", ct, jobId, batchId);
+        "DELETE FROM AggregationTreeStageNodes WHERE JobId=@p0 AND BatchId=@p1; DELETE FROM AggregationTreeStageEdges WHERE JobId=@p0 AND BatchId=@p1; DELETE FROM AggregationTreeStageAliases WHERE JobId=@p0 AND BatchId=@p1", ct, jobId, batchId);
     public async Task ResetBatchAsync(Guid jobId, AggregationFetchBatch batch, CancellationToken ct)
     {
         await using var db = await Open(ct);
@@ -377,7 +448,8 @@ public sealed class AggregationTreeRepository(
         var after = cursor is null ? "" : $" AND {order}>@p1 COLLATE BINARY";
         await using var command = Command(db, $"""
             SELECT n.Code,n.PackageType,n.Status,n.State,n.Error,n.ChildCount,n.Valid,n.Requested,
-              EXISTS(SELECT 1 FROM AggregationTreeEdges e JOIN AggregationTreeNodes c ON c.JobId=e.JobId AND c.Code=e.Child WHERE e.JobId=n.JobId AND e.Parent=n.Code)
+              EXISTS(SELECT 1 FROM AggregationTreeEdges e JOIN AggregationTreeNodes c ON c.JobId=e.JobId AND c.Code=e.Child WHERE e.JobId=n.JobId AND e.Parent=n.Code),
+              (SELECT a.OriginalCode FROM AggregationTreeAliases a WHERE a.JobId=n.JobId AND a.ResolvedCode=n.Code ORDER BY a.OriginalCode LIMIT 1)
             FROM {from} WHERE {filter}{after}
             ORDER BY {order} COLLATE BINARY LIMIT 101
             """, jobId, cursor, parent);
@@ -386,7 +458,7 @@ public sealed class AggregationTreeRepository(
         while (await reader.ReadAsync(ct)) result.Add(new(reader.GetString(0), reader.IsDBNull(1) ? null : reader.GetString(1),
             reader.IsDBNull(2) ? null : reader.GetString(2), reader.GetString(3),
             reader.IsDBNull(4) ? (reader.GetString(3) == "Loaded" && !reader.GetBoolean(6) ? "Путь ещё не подтверждён: цикл или недоступен родитель." : null) : reader.GetString(4),
-            reader.GetInt64(5), reader.GetBoolean(6), reader.GetBoolean(7), reader.GetBoolean(8)));
+            reader.GetInt64(5), reader.GetBoolean(6), reader.GetBoolean(7), reader.GetBoolean(8)) { OriginalCode = reader.IsDBNull(9) ? null : reader.GetString(9) });
         var next = result.Count > 100 ? result[99].Code : null;
         if (result.Count > 100) result.RemoveAt(100);
         return new(result, next);
@@ -509,6 +581,6 @@ public sealed class AggregationTreeRepository(
     public async Task DeleteAsync(Guid jobId, CancellationToken ct)
     {
         await using var db = await Open(ct);
-        await Execute(db, "DELETE FROM AggregationTreeStageNodes WHERE JobId=@p0; DELETE FROM AggregationTreeStageEdges WHERE JobId=@p0; DELETE FROM AggregationTreeJobs WHERE Id=@p0 AND State='Deleting'", ct, jobId);
+        await Execute(db, "DELETE FROM AggregationTreeStageNodes WHERE JobId=@p0; DELETE FROM AggregationTreeStageEdges WHERE JobId=@p0; DELETE FROM AggregationTreeStageAliases WHERE JobId=@p0; DELETE FROM AggregationTreeJobs WHERE Id=@p0 AND State='Deleting'", ct, jobId);
     }
 }

@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Net.Http.Headers;
+using CrptWorkbench.Domain;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 
@@ -32,18 +33,23 @@ public sealed class CorrelationIdHandler : DelegatingHandler
     }
 }
 
-public sealed class ProductionTrueApiNetworkGuardHandler : DelegatingHandler
+public sealed class ProductionTrueApiNetworkGuardHandler(
+    string baseUrl = CrptIntegrationOptions.ProductionTrueApiBaseUrl) : DelegatingHandler
 {
+    private readonly Uri _baseAddress = CrptIntegrationOptions.IsApprovedTrueApiBaseUrl(baseUrl)
+        ? new Uri(baseUrl.TrimEnd('/') + "/")
+        : throw new InvalidOperationException("True API base URL must match an approved endpoint.");
+
     protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
     {
         var uri = request.RequestUri;
-        var shipmentBody = ShipmentDocumentRequest.IsVerifiedBodyRequest(request);
+        var shipmentBody = ShipmentDocumentRequest.IsVerifiedBodyRequest(request, _baseAddress.Host);
         var validMethod = uri?.AbsolutePath switch
         {
             "/api/v3/true-api/auth/key" => request.Method == HttpMethod.Get,
             "/api/v3/true-api/auth/simpleSignIn" => request.Method == HttpMethod.Post,
             "/api/v3/true-api/cises/info" => request.Method == HttpMethod.Post,
-            "/api/v3/true-api/cises/history" => request.Method == HttpMethod.Post && CodeHistoryRequestUri.IsAllowed(uri),
+            "/api/v3/true-api/cises/history" => request.Method == HttpMethod.Post && CodeHistoryRequestUri.IsAllowed(uri.AbsoluteUri, _baseAddress.AbsoluteUri),
             "/api/v3/true-api/lk/documents/create" => request.Method == HttpMethod.Post &&
                 uri.Query.StartsWith("?pg=", StringComparison.Ordinal) && PackageCreationRequest.IsAllowedGroup(uri.Query[4..]),
             _ when uri is not null && (IsDocumentInfoRequest(uri) || shipmentBody) => request.Method == HttpMethod.Get,
@@ -51,7 +57,7 @@ public sealed class ProductionTrueApiNetworkGuardHandler : DelegatingHandler
         };
 
         if (uri is null || !uri.IsAbsoluteUri || uri.Scheme != Uri.UriSchemeHttps ||
-            !string.Equals(uri.Host, "markirovka.crpt.ru", StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(uri.Host, _baseAddress.Host, StringComparison.OrdinalIgnoreCase) ||
             uri.Port != 443 || !string.IsNullOrEmpty(uri.UserInfo) ||
             (!IsDocumentInfoRequest(uri) && !shipmentBody && uri.AbsolutePath != "/api/v3/true-api/lk/documents/create" &&
                 uri.AbsolutePath != "/api/v3/true-api/cises/history" && !string.IsNullOrEmpty(uri.Query)) ||

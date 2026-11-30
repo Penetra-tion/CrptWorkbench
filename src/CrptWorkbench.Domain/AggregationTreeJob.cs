@@ -6,7 +6,10 @@ public sealed record AggregationTreeJob(
     long NodesLoaded, long NodeErrors, long Revision, DateTimeOffset CreatedAt, string? Error);
 
 public sealed record AggregationJobNode(string Code, string? PackageType, string? Status,
-    string State, string? Error, long ChildCount, bool Valid, bool Requested, bool HasChildren);
+    string State, string? Error, long ChildCount, bool Valid, bool Requested, bool HasChildren)
+{
+    public string? OriginalCode { get; init; }
+}
 public sealed record AggregationNodePage(IReadOnlyList<AggregationJobNode> Items, string? NextCursor);
 public sealed record AggregationRejectedRow(long Line, string Value, string Reason);
 public sealed record AggregationRejectedPage(IReadOnlyList<AggregationRejectedRow> Items, long? NextCursor);
@@ -47,6 +50,7 @@ public interface IAggregationTreeRepository
         foreach (var node in nodes) await StageNodeAsync(jobId, batchId, node, ct);
     }
     Task PublishAsync(Guid jobId, AggregationFetchBatch batch, string? error, CancellationToken ct);
+    Task StageAliasesAsync(Guid jobId, Guid batchId, IReadOnlyList<AggregationCodeAlias> aliases, CancellationToken ct) => throw new NotSupportedException();
     Task ResetBatchAsync(Guid jobId, AggregationFetchBatch batch, CancellationToken ct);
     Task ValidateAsync(Guid jobId, CancellationToken ct);
     Task<AggregationNodePage> NodesAsync(Guid jobId, string? parent, string? cursor, CancellationToken ct);

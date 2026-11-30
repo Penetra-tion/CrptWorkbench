@@ -1,6 +1,8 @@
 fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
 label { display: grid; gap: .35rem; margin-bottom: .8rem; }
+.utilisation-field > label { margin: 0; }
 .form-grid { align-items: end; }
+.utilisation-fields { align-items: start; }
 .form-grid > label { min-width: 0; margin: 14px 0; }
 .product-group-field { min-width: 0; margin: 14px 0; display: grid; align-content: start; gap: 7px; }
 .product-group-head { display: flex; align-items: center; justify-content: space-between; gap: .75rem; min-height: 30px; flex-wrap: wrap; }

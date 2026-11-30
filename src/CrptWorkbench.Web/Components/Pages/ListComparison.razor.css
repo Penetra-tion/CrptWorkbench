@@ -1,0 +1,12 @@
+.comparison-inputs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; gap: 1rem; margin-bottom: var(--space-4); }
+.comparison-inputs ::deep .panel { min-width: 0; }
+.comparison-inputs ::deep .comparison-source { overflow-wrap: anywhere; }
+.comparison-inputs ::deep textarea { min-height: 10rem; font-family: var(--font-mono, monospace); white-space: pre; }
+.comparison-inputs ::deep code { white-space: pre-wrap; overflow-wrap: anywhere; }
+.comparison-inputs ::deep .comparison-preview { max-height: 18rem; overflow: auto; padding-left: 2rem; }
+.comparison-groups, .comparison-actions, .comparison-totals { display: flex; flex-wrap: wrap; gap: .75rem; margin: 1rem 0; }
+.comparison-key { white-space: pre-wrap; overflow-wrap: anywhere; }
+.table-wrap { max-width: 100%; overflow-x: auto; }
+td:first-child { max-width: 42rem; }
+@media (max-width: 760px) { .comparison-inputs { grid-template-columns: minmax(0, 1fr); } .comparison-groups .button { width: 100%; } }
+@container (max-width: 719px) { .comparison-inputs { grid-template-columns: minmax(0, 1fr); } }

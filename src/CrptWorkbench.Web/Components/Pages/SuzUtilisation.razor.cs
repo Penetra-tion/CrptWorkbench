@@ -10,6 +10,16 @@ namespace CrptWorkbench.Web.Components.Pages;
 
 public partial class SuzUtilisation
 {
+    [SupplyParameterFromQuery(Name = "job")] public Guid? RequestedJob { get; set; }
+    protected override async Task OnParametersSetAsync()
+    {
+        ++_detailVersion; _details = null;
+        if (SessionJobs.IsReady)
+        {
+            await ReloadJobsAsync();
+            if (RequestedJob is { } id) await ReadDetailsAsync(id);
+        }
+    }
     private const string FilterKey = "crpt-workbench-suz-utilisation-favorite-groups-only";
     private readonly HashSet<string> _favorites = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _common = new(StringComparer.Ordinal);
@@ -47,6 +57,7 @@ public partial class SuzUtilisation
     protected override void OnInitialized() { Workbench.ProfileChanged += ProfileChanged; SetDefaults(); }
     protected override async Task OnAfterRenderAsync(bool firstRender)
     {
+        if (firstRender) await SessionJobs.InitializeAsync();
         if (!firstRender)
         {
             if (_module is not null && !SelectedGroup.Automatic)
@@ -62,6 +73,7 @@ public partial class SuzUtilisation
         _favoriteGroupsOnly = await JavaScript.InvokeAsync<bool>("crptWorkbench.getLocalFlag", FilterKey);
         await LoadFavoritesAsync();
         await LoadJobsAsync(false);
+        if (RequestedJob is { } requested) await ReadDetailsAsync(requested);
         if (_disposed) return;
         StateHasChanged();
         _polling = PollAsync();
@@ -193,6 +205,7 @@ public partial class SuzUtilisation
         var request = Request();
         _preparation = null;
         var result = await Utilisation.SubmitAsync(id, request, token);
+        await SessionJobs.RememberAsync(id, BackgroundJobKind.SuzUtilisation, result.Job.Id);
         if (!Current(version)) return;
         _preparation = null;
         _details = result; _visibleReports = 100;
@@ -311,7 +324,9 @@ public partial class SuzUtilisation
             }
             else
             {
-                var page = await Utilisation.ListPageAsync(id, append ? _jobCursor : null, _lifetime.Token);
+                var page = await SessionJobs.ListAsync(id, BackgroundJobKind.SuzUtilisation, append ? _jobCursor : null,
+                    (ids, ct) => Utilisation.GetManyAsync(id, ids, ct), x => x.Id, _lifetime.Token,
+                    RequestedJob, x => x.Mode == IntegrationOptions.Value.Mode);
                 if (!Current(context) || load != _jobLoadVersion) return;
                 _jobs = append ? _jobs.Concat(page.Items).DistinctBy(x => x.Id).ToArray() : page.Items;
                 _jobCursor = page.NextCursor; _jobTotal = page.TotalCount;

@@ -49,6 +49,8 @@ public sealed class TrueApiAggregationTreeHandler(ITrueApiClient client, Aggrega
         var input = Parse(values);
         var watch = Stopwatch.StartNew();
         var states = new Dictionary<string, NodeState>(StringComparer.Ordinal);
+        var aliases = new Dictionary<string, string>(StringComparer.Ordinal);
+        string Resolve(string code) => aliases.GetValueOrDefault(code) ?? code;
         var links = new Dictionary<(string Parent, string Child), AggregationTreeLink>();
         var exchanges = new List<IntegrationExchange>();
         var diagnostics = new HashSet<string>(StringComparer.Ordinal);
@@ -59,13 +61,18 @@ public sealed class TrueApiAggregationTreeHandler(ITrueApiClient client, Aggrega
 
         NodeState Reserve(string code)
         {
+            code = Resolve(code);
             if (states.TryGetValue(code, out var existing)) return existing;
             var state = new NodeState(code);
             states.Add(code, state);
             return state;
         }
 
-        void AddLink(string parent, string child) => links.TryAdd((parent, child), new(parent, child, true));
+        void AddLink(string parent, string child)
+        {
+            parent = Resolve(parent); child = Resolve(child);
+            links.TryAdd((parent, child), new(parent, child, true));
+        }
 
         async Task Fetch(string[] codes, string stage)
         {
@@ -98,9 +105,18 @@ public sealed class TrueApiAggregationTreeHandler(ITrueApiClient client, Aggrega
                     if (matches is null || matches.Length == 0) { state.Error = "Ответ по коду отсутствует."; continue; }
                     if (matches.Length != 1) { state.Error = "Неоднозначный ответ: по коду получено несколько результатов."; continue; }
                     var item = matches[0];
-                    if (!CodeInfoResults.IsFound(item)) { state.Error = "Код недоступен или не найден."; continue; }
+                    if (!CodeInfoResults.IsFound(item)) { state.Error = item.ErrorMessage ?? "Код недоступен или не найден."; continue; }
                     var info = item.CisInfo!;
-                    if (!string.IsNullOrEmpty(info.Cis) && info.Cis != code)
+                    if (item.OriginalCode is not null && info.RequestedCis is { } resolved)
+                    {
+                        aliases[code] = resolved;
+                        if (states.TryGetValue(resolved, out var canonical)) state = canonical;
+                        state.Code = resolved;
+                        state.Attempted = true;
+                        states[code] = state;
+                        states[resolved] = state;
+                    }
+                    if (!string.IsNullOrEmpty(info.Cis) && info.Cis != Resolve(code))
                     {
                         state.Error = "Ответ содержит другой КИ; связь с запрошенным кодом не подтверждена.";
                         continue;
@@ -135,6 +151,8 @@ public sealed class TrueApiAggregationTreeHandler(ITrueApiClient client, Aggrega
             cancellationToken.ThrowIfCancellationRequested();
             var state = Reserve(root)!;
             if (!state.Attempted) await Fetch([root], "Поиск верхней упаковки");
+            root = Resolve(root);
+            state = states[root];
             if (!ascent.Add(root)) { state.Error = "Цикл в цепочке родителей."; break; }
             if (!state.Loaded || state.Error is not null || stop || state.Parent is null) break;
             Reserve(state.Parent);
@@ -143,7 +161,7 @@ public sealed class TrueApiAggregationTreeHandler(ITrueApiClient client, Aggrega
         }
 
         var queue = new Queue<string>();
-        queue.Enqueue(input.IncludeSiblings ? root : input.Code);
+        queue.Enqueue(input.IncludeSiblings ? root : Resolve(input.Code));
         var expanded = new HashSet<string>(StringComparer.Ordinal);
         while (queue.Count > 0 && !stop)
         {
@@ -167,6 +185,15 @@ public sealed class TrueApiAggregationTreeHandler(ITrueApiClient client, Aggrega
         cancellationToken.ThrowIfCancellationRequested();
 
         // Both observations may be optional, but they must not contradict each other.
+        foreach (var state in states.Values.Distinct())
+        {
+            if (state.Parent is not null) state.Parent = Resolve(state.Parent);
+            state.Children = state.Children.Select(Resolve).Distinct(StringComparer.Ordinal).ToArray();
+            state.ChildSet = state.Children.ToHashSet(StringComparer.Ordinal);
+        }
+        var resolvedLinks = links.Values.Select(link => link with { Parent = Resolve(link.Parent), Child = Resolve(link.Child) }).ToArray();
+        links.Clear();
+        foreach (var link in resolvedLinks) links.TryAdd((link.Parent, link.Child), link);
         foreach (var entry in links.ToArray())
         {
             var link = entry.Value;
@@ -187,7 +214,7 @@ public sealed class TrueApiAggregationTreeHandler(ITrueApiClient client, Aggrega
             foreach (var link in group) links[(link.Parent, link.Child)] = link with { Confirmed = false, Error = states[group.Key].Error };
         }
         MarkCycles(states, links);
-        var nodes = states.Values.Select(s => new AggregationTreeNode(s.Code, s.Type, s.Status, s.Loaded,
+        var nodes = states.Values.Distinct().Select(s => new AggregationTreeNode(s.Code, s.Type, s.Status, s.Loaded,
             s.Error ?? (!s.Loaded ? "Узел не загружен." : null), s.Children.Length,
             s.Children.Count(c => !links.ContainsKey((s.Code, c))))).ToArray();
         var complete = !stop && nodes.All(n => n.Loaded && n.Error is null) && links.Values.All(l => l.Confirmed);
@@ -215,7 +242,7 @@ public sealed class TrueApiAggregationTreeHandler(ITrueApiClient client, Aggrega
             token.ThrowIfCancellationRequested();
             if (shouldStop()) return new(null, exchanges, 403, "Загрузка остановлена из-за ошибки доступа.", false);
             IntegrationExchange exchange;
-            try { exchange = await client.ExecuteAsync(request, token); }
+            try { exchange = await CodeInfoLookup.ExecuteAsync(client, request, token, preserveTreePartialResults: true); }
             catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
             catch (Exception exception) when (ApiDispatchNotStartedException.IsPresent(exception))
             { return new(null, exchanges, 403, "Загрузка остановлена из-за ошибки доступа.", false); }
@@ -224,10 +251,10 @@ public sealed class TrueApiAggregationTreeHandler(ITrueApiClient client, Aggrega
                 // Never expose raw transport text, credentials or response fragments as diagnostics.
                 exchange = new(502, request.Method, request.Url, request.Headers, request.Body,
                     new Dictionary<string, string>(), null, TimeSpan.Zero);
-                exchanges.Add(exchange);
+                exchanges.AddRange(exchange.Exchanges ?? [exchange]);
                 return new(null, exchanges, 502, "Не удалось получить сведения по партии кодов.", false);
             }
-            exchanges.Add(exchange);
+            exchanges.AddRange(exchange.Exchanges ?? [exchange]);
             if (exchange.StatusCode == 429 && attempt < 2)
             {
                 if (!await ApiReadRetry.WaitAsync(exchange.ResponseHeaders, attempt, token, _ => Task.FromResult(!shouldStop())))
@@ -239,9 +266,9 @@ public sealed class TrueApiAggregationTreeHandler(ITrueApiClient client, Aggrega
             var parsed = CodeInfoResults.Parse(exchange.ResponseBody);
             if (parsed is null) return new(null, exchanges, 502, "Некорректный формат ответа по партии кодов.", false);
             var requested = codes.ToHashSet(StringComparer.Ordinal);
-            var unexpected = parsed.Items.Any(i => i.CisInfo?.RequestedCis is not { } code || !requested.Contains(code));
+            var unexpected = parsed.Items.Any(i => (i.OriginalCode ?? i.CisInfo?.RequestedCis) is not { } code || !requested.Contains(code));
             var grouped = parsed.Items.Where(i => i.CisInfo?.RequestedCis is not null)
-                .GroupBy(i => i.CisInfo!.RequestedCis!, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.ToArray(), StringComparer.Ordinal);
+                .GroupBy(i => i.OriginalCode ?? i.CisInfo!.RequestedCis!, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.ToArray(), StringComparer.Ordinal);
             return new(grouped, exchanges, exchange.StatusCode, null, unexpected);
         }
         throw new UnreachableException();
@@ -285,7 +312,7 @@ public sealed class TrueApiAggregationTreeHandler(ITrueApiClient client, Aggrega
 
     private sealed class NodeState(string code)
     {
-        public string Code { get; } = code;
+        public string Code { get; set; } = code;
         public bool Attempted { get; set; }
         public bool Loaded { get; set; }
         public string? Type { get; set; }

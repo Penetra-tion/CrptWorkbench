@@ -149,23 +149,24 @@ public sealed class RealTrueApiClient(
     private readonly ConcurrentDictionary<string, DateTimeOffset> _shipmentTypeProofs = new(StringComparer.Ordinal);
     private readonly object _shipmentProofCapacityGate = new();
     public Uri BaseAddress { get; } = CreateBaseAddress(options.Value);
+    private string CodeInfoUrl => BaseAddress.AbsoluteUri + "cises/info";
 
     public async Task<IntegrationExchange> ExecuteAsync(IntegrationRequest request, CancellationToken cancellationToken = default)
     {
         if (request.OperationId is not ("true-api.code-info" or "true-api.code-info-bulk" or "true-api.aggregation-tree" or "true-api.document-status" or "true-api.package-transformation" or "true-api.package-aggregation" or "true-api.code-correction" or ShipmentDocumentRequest.OperationId))
             throw new InvalidOperationException("The production True API client only permits approved operations.");
         var targetUrl = request.OperationId == "true-api.document-status"
-            ? DocumentInfoRequestUri.Build(request.Url, "markirovka.crpt.ru").AbsoluteUri
+            ? DocumentInfoRequestUri.Build(request.Url, BaseAddress.Host).AbsoluteUri
             : request.Url;
 
         var shipment = request.OperationId == ShipmentDocumentRequest.OperationId;
         string? shipmentProof = null;
         if (shipment)
         {
-            if (request.Method == "POST" && request.Body is null && CodeHistoryRequestUri.IsAllowed(request.Url)) { }
+            if (request.Method == "POST" && request.Body is null && CodeHistoryRequestUri.IsAllowed(request.Url, BaseAddress.AbsoluteUri)) { }
             else
             {
-                var uri = ShipmentDocumentRequest.Build(request, "markirovka.crpt.ru");
+                var uri = ShipmentDocumentRequest.Build(request, BaseAddress.Host);
                 targetUrl = uri.AbsoluteUri;
                 var auth = request.Authentication ?? throw new InvalidOperationException("True API authentication context is missing.");
                 var group = uri.Query.Split('&').FirstOrDefault(part => part.StartsWith("pg=", StringComparison.Ordinal)) ?? "";
@@ -184,13 +185,12 @@ public sealed class RealTrueApiClient(
         if (PackageCreationRequest.IsCreation(request.OperationId)) PackageCreationRequest.Validate(request);
         if (request.OperationId == "true-api.code-info" &&
             (request.Method != "POST" ||
-             (request.Url != $"{CrptIntegrationOptions.ProductionTrueApiBaseUrl}/cises/info" &&
-              !CodeHistoryRequestUri.IsAllowed(request.Url))))
+             (request.Url != CodeInfoUrl && !CodeHistoryRequestUri.IsAllowed(request.Url, BaseAddress.AbsoluteUri))))
             throw new InvalidOperationException("Invalid code information request.");
-        if (request.OperationId == "true-api.code-info" && request.Url != $"{CrptIntegrationOptions.ProductionTrueApiBaseUrl}/cises/info" && request.Body is not null)
+        if (request.OperationId == "true-api.code-info" && request.Url != CodeInfoUrl && request.Body is not null)
             throw new InvalidOperationException("Code history must not include a request body.");
         if (request.OperationId is "true-api.code-info-bulk" or "true-api.aggregation-tree" &&
-            (request.Method != "POST" || request.Url != $"{CrptIntegrationOptions.ProductionTrueApiBaseUrl}/cises/info" || request.Body is null))
+            (request.Method != "POST" || request.Url != CodeInfoUrl || request.Body is null))
             throw new InvalidOperationException("Invalid bulk code information request.");
         if (request.OperationId is "true-api.code-info-bulk" or "true-api.aggregation-tree")
         {
@@ -239,7 +239,7 @@ public sealed class RealTrueApiClient(
     {
         // Streaming is restricted to the reviewed aggregation request, before authentication or HTTP.
         if (request.OperationId != "true-api.aggregation-tree" || request.Method != "POST" ||
-            request.Url != $"{CrptIntegrationOptions.ProductionTrueApiBaseUrl}/cises/info" || request.Body is null)
+            request.Url != CodeInfoUrl || request.Body is null)
             throw new InvalidOperationException("Invalid streaming aggregation information request.");
         try
         {
@@ -362,10 +362,9 @@ public sealed class RealTrueApiClient(
     {
         if (options.Mode != CrptIntegrationMode.Production)
             throw new InvalidOperationException("RealTrueApiClient can only be used in Production mode.");
-        if (!Uri.TryCreate(options.TrueApiBaseUrl.TrimEnd('/') + "/", UriKind.Absolute, out var uri) ||
-            uri.AbsoluteUri != CrptIntegrationOptions.ProductionTrueApiBaseUrl + "/")
-            throw new InvalidOperationException("Production True API base URL must match the approved endpoint.");
-        return uri;
+        if (!CrptIntegrationOptions.IsApprovedTrueApiBaseUrl(options.TrueApiBaseUrl))
+            throw new InvalidOperationException("True API base URL must match an approved endpoint.");
+        return new Uri(options.TrueApiBaseUrl.TrimEnd('/') + "/");
     }
 }
 

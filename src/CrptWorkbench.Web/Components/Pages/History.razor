@@ -9,6 +9,18 @@
 
 <PageTitle>История — CRPT Workbench</PageTitle>
 
+<nav class="result-view-switch view-switch" aria-label="Раздел истории">
+    <a class="@(!JobsSelected ? "active" : null)" aria-current="@(!JobsSelected ? "page" : null)" href="/history">Запросы</a>
+    <a class="@(JobsSelected ? "active" : null)" aria-current="@(JobsSelected ? "page" : null)" href="/history?tab=jobs">Фоновые задания</a>
+</nav>
+
+@if (JobsSelected)
+{
+    <BackgroundJobHistory />
+}
+else
+{
+
 <div class="page-heading"><div><span class="eyebrow">Диагностика</span><h1>История запросов</h1></div><button class="button ghost" @onclick="LoadAsync">Обновить</button></div>
 
 <div class="history-grid @(_items.Count == 0 && !_missing ? "history-empty" : null)">
@@ -69,17 +81,17 @@
             {
                 <div class="muted">Идентификатор операции: @_selected.OperationId</div>
                 @if (!string.IsNullOrEmpty(_selected.Error)) { <div class="notice error">@_selected.Error</div> }
-                @if (ReadExchanges(_selected).Count > 0)
+                var exchanges = ReadExchanges(_selected);
+                @if (exchanges.Count > 0)
                 {
-                    <IncrementalList Items="@ReadExchanges(_selected)" ResetKey="@_selected.Id" Context="exchange">
-                        <details class="exchange-section" open><summary>@exchange.HttpMethod @exchange.RequestUrl — HTTP @exchange.StatusCode</summary>
-                        <div class="exchange-content"><h3>Request</h3><pre>@exchange.RequestHeaders</pre>@if (!string.IsNullOrWhiteSpace(exchange.RequestBody)) { <pre>@exchange.RequestBody</pre> }<h3>Response</h3><pre>@exchange.ResponseHeaders</pre><pre>@exchange.ResponseBody</pre></div></details>
+                    <IncrementalList @key="_selected.Id" Items="exchanges" ResetKey="@_selected.Id" Context="exchange">
+                        <LazyDisclosure CssClass="exchange-section"><Heading>@exchange.HttpMethod @exchange.RequestUrl — HTTP @exchange.StatusCode</Heading><ChildContent><div class="exchange-content"><h3>Request</h3><pre>@exchange.RequestHeaders</pre>@if (!string.IsNullOrWhiteSpace(exchange.RequestBody)) { <pre>@exchange.RequestBody</pre> }<h3>Response</h3><pre>@exchange.ResponseHeaders</pre><pre>@exchange.ResponseBody</pre></div></ChildContent></LazyDisclosure>
                     </IncrementalList>
                 }
                 else
                 {
-                    <h3>Request</h3><div class="request-url">@_selected.Url</div><pre>@_selected.RequestHeaders</pre>@if (!string.IsNullOrWhiteSpace(_selected.RequestBody)) { <pre>@_selected.RequestBody</pre> }
-                    <h3>Response</h3><pre>@_selected.ResponseHeaders</pre><pre>@_selected.ResponseBody</pre>
+                    <LazyDisclosure @key="_selected.Id" CssClass="exchange-section"><Heading>@_selected.Url</Heading><ChildContent><h3>Request</h3><pre>@_selected.RequestHeaders</pre>@if (!string.IsNullOrWhiteSpace(_selected.RequestBody)) { <pre>@_selected.RequestBody</pre> }
+                    <h3>Response</h3><pre>@_selected.ResponseHeaders</pre><pre>@_selected.ResponseBody</pre></ChildContent></LazyDisclosure>
                 }
             }
             </div>
@@ -87,8 +99,12 @@
     </section>
     }
 </div>
+}
 
 @code {
+    [SupplyParameterFromQuery(Name = "tab")] public string? Tab { get; set; }
+    [SupplyParameterFromQuery(Name = "id")] public string? RequestedHistoryId { get; set; }
+    private bool JobsSelected => string.Equals(Tab, "jobs", StringComparison.OrdinalIgnoreCase);
     private IReadOnlyList<ApiRequestLogSummary> _items = [];
     private IReadOnlyDictionary<string, string> _names = new Dictionary<string, string>();
     private ApiRequestLog? _selected;
@@ -102,13 +118,32 @@
     private string? _listError;
     private bool _hasMore;
     private bool _loadingMore;
+    private bool _requestsLoaded;
 
-    protected override async Task OnInitializedAsync()
+    protected override void OnInitialized()
     {
         _names = Registry.List().ToDictionary(x => x.Id, x => x.Name, StringComparer.OrdinalIgnoreCase);
         Navigation.LocationChanged += OnLocationChanged;
         Workbench.ProfileChanged += OnProfileChanged;
-        await LoadAsync();
+    }
+
+    protected override async Task OnParametersSetAsync()
+    {
+        if (JobsSelected)
+        {
+            _requestsLoaded = false;
+            _loadVersion++;
+            _selectionVersion++;
+            _items = []; _cursor = null; _totalCount = null;
+            _hasMore = false; _loadingMore = false; _listError = null;
+            SetSelected(null, false);
+        }
+        else if (!_requestsLoaded)
+        {
+            _requestsLoaded = true;
+            await LoadAsync();
+        }
+        else await SelectFromUrlAsync();
     }
 
     private async Task LoadAsync()
@@ -196,12 +231,17 @@
 
     private void OnLocationChanged(object? sender, LocationChangedEventArgs args) => _ = InvokeAsync(async () =>
     {
+        var location = Navigation.ToAbsoluteUri(args.Location);
+        if (location.AbsolutePath != "/history") return;
+        var query = QueryHelpers.ParseQuery(location.Query);
+        if (!_requestsLoaded || string.Equals(query["tab"].ToString(), "jobs", StringComparison.OrdinalIgnoreCase)) return;
         await SelectFromUrlAsync();
         StateHasChanged();
     });
 
     private void OnProfileChanged(object? sender, Guid? profileId) => _ = InvokeAsync(async () =>
     {
+        if (JobsSelected) return;
         await LoadAsync();
         StateHasChanged();
     });

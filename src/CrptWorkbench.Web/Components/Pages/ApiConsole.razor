@@ -9,6 +9,7 @@
 @inject ExecuteApiOperationService Executor
 @inject CodeHistoryDocumentLookup DocumentLookup
 @inject BulkCodeFileService BulkFiles
+@inject SessionJobPages SessionJobs
 @inject BulkCodeDownloadTickets BulkTickets
 @inject ProfileService Profiles
 @inject WorkbenchContext Workbench
@@ -61,8 +62,8 @@
                     {
                         <div class="file-text-field">
                             <label for="code-text-input">@field.Label</label>
-                            <FileTextInput @key="_selected.Id" ZoneId="code-file-drop" FileId="code-file-input" Disabled="@(_running || _bulkUploading)" Hint="@(_selected.Id == TrueApiBulkCodeInfoHandler.OperationId ? "TXT-файл запускает фоновую обработку и не помещается в поле." : null)" OnFileChange="@(_selected.Id == TrueApiBulkCodeInfoHandler.OperationId ? UploadBulkFileAsync : ReadCodesFileAsync)">
-                                <textarea id="code-text-input" rows="7" value="@GetValue(field.Name)" @oninput="args => SetValue(field.Name, args.Value?.ToString())" placeholder="@field.Placeholder" required="@field.Required" disabled="@(_running || _bulkUploading)" spellcheck="false" aria-describedby="@($"help-{field.Name}")"></textarea>
+                            <FileTextInput @key="_selected.Id" ZoneId="code-file-drop" FileId="code-file-input" Disabled="@(_running || _bulkUploading || !SessionJobs.IsReady)" Hint="@(_selected.Id == TrueApiBulkCodeInfoHandler.OperationId ? "TXT-файл запускает фоновую обработку и не помещается в поле." : null)" OnFileChange="@(_selected.Id == TrueApiBulkCodeInfoHandler.OperationId ? UploadBulkFileAsync : ReadCodesFileAsync)">
+                                <textarea @key="_codeInputVersion" id="code-text-input" rows="7" value="@GetValue(field.Name)" placeholder="@field.Placeholder" required="@field.Required" disabled="@(_running || _bulkUploading || !SessionJobs.IsReady)" spellcheck="false" aria-describedby="@($"help-{field.Name}")"></textarea>
                             </FileTextInput>
                             <TraceXSqlImport @key="TraceXImportKey" Columns="1" MaxBytes="1000000" Bulk="@(_selected.Id == TrueApiBulkCodeInfoHandler.OperationId)" Disabled="@(_running || _bulkUploading)" OnApply="ApplyTraceXCodesAsync" OnBulkPrepared="ResetBulkJobsAsync" />
                             @if (GetFieldHelp(field.HelpText) is not null) { <small id="@($"help-{field.Name}")" class="muted field-help">@GetFieldHelp(field.HelpText)</small> }
@@ -95,7 +96,7 @@
             </div>
 
             <div class="actions editor-actions submit-actions">
-                <button type="button" class="button primary execute-button" @onclick="ExecuteAsync" disabled="@_running">
+                <button type="button" class="button primary execute-button" @onclick="ExecuteFromEditorAsync" disabled="@(_running || _bulkUploading || !SessionJobs.IsReady)">
                     <span aria-hidden="true">@(_running ? "◌" : "→")</span>@(_running ? "Выполняется…" : "Получить информацию")
                 </button>
                 @if (_running && _selected.Id is TrueApiBulkCodeInfoHandler.OperationId or TrueApiAggregationTreeHandler.OperationId)
@@ -129,6 +130,7 @@
                 }
                 <div class="bulk-jobs">
                     <div class="actions bulk-jobs-heading"><strong>Файловые задания</strong><button type="button" class="button ghost" @onclick="ResetBulkJobsAsync">Обновить</button></div>
+                    <JobSessionNotice FromHistory="@(RequestedBulkJob is not null)" />
                     @if (_bulkJobs.Count == 0) { <p class="muted">Заданий пока нет.</p> }
                     @foreach (var job in _bulkJobs)
                     {
@@ -276,18 +278,16 @@
         {
             <div class="panel-title">
                 <div><span class="eyebrow">Технический результат</span><h2>Фактические HTTP-обмены</h2></div>
-                <div class="actions compact"><button type="button" class="button ghost" @onclick="CopyRequestAsync">Копировать запрос</button><button type="button" class="button ghost" @onclick="CopyResponseAsync">Копировать ответ</button><button type="button" class="button ghost" @onclick="ExecuteAsync" disabled="@_running">Повторить</button></div>
+                <div class="actions compact"><button type="button" class="button ghost" @onclick="CopyRequestAsync">Копировать запрос</button><button type="button" class="button ghost" @onclick="CopyResponseAsync">Копировать ответ</button><button type="button" class="button ghost" @onclick="ExecuteFromEditorAsync" disabled="@_running">Повторить</button></div>
             </div>
             <div class="metrics"><span>Method <strong>@_result.HttpMethod</strong></span><span>Status <strong class="@(_result.Success ? "success" : "danger")">@(_result.StatusCode?.ToString() ?? "ERROR")</strong></span><span>Duration <strong>@_result.Duration.TotalMilliseconds.ToString("0") ms</strong></span></div>
             @if (_result.Error is not null)
             {
                 <div class="notice error">@_result.Error.Message</div>
             }
-            <IncrementalList Items="@(_result.Exchanges ?? [])" ResetKey="@_result.CorrelationId" Context="exchange">
-                <details class="exchange-section" open>
-                    <summary><span>@exchange.HttpMethod @exchange.RequestUrl — HTTP @exchange.StatusCode</span><span class="chevron" aria-hidden="true">⌄</span></summary>
-                    <div class="exchange-content"><h3>Request</h3><pre>@exchange.RequestHeaders</pre>@if (!string.IsNullOrWhiteSpace(exchange.RequestBody)) { <pre>@exchange.RequestBody</pre> }<h3>Response</h3><pre>@exchange.ResponseHeaders</pre><pre>@exchange.ResponseBody</pre></div>
-                </details>
+            <IncrementalList @key="_result.CorrelationId" Items="@(_result.Exchanges ?? [])" ResetKey="@_result.CorrelationId" Context="exchange">
+                <LazyDisclosure CssClass="exchange-section"><Heading>@exchange.HttpMethod @exchange.RequestUrl — HTTP @exchange.StatusCode</Heading><ChildContent><div class="exchange-content"><h3>Request</h3><pre>@exchange.RequestHeaders</pre>@if (!string.IsNullOrWhiteSpace(exchange.RequestBody)) { <pre>@exchange.RequestBody</pre> }<h3>Response</h3><pre>@exchange.ResponseHeaders</pre><pre>@exchange.ResponseBody</pre></div>
+                </ChildContent></LazyDisclosure>
             </IncrementalList>
         }
     </section>
@@ -445,6 +445,7 @@
     private bool _unknownOperation;
     private string? _lastQuery;
     [SupplyParameterFromQuery(Name = "aggregationJob")] public Guid? RequestedAggregationJob { get; set; }
+    [SupplyParameterFromQuery(Name = "bulkJob")] public Guid? RequestedBulkJob { get; set; }
     [SupplyParameterFromQuery(Name = "operation")] public string? RequestedOperation { get; set; }
     [SupplyParameterFromQuery(Name = "code")] public string? RequestedCode { get; set; }
     [SupplyParameterFromQuery(Name = "document")] public string? RequestedDocument { get; set; }
@@ -460,6 +461,7 @@
         var query = Navigation.ToAbsoluteUri(Navigation.Uri).Query;
         if (query == _lastQuery) return;
         _lastQuery = query;
+        if (SessionJobs.IsReady) await ResetBulkJobsAsync();
         if (_codeSnapshot is { } snapshot && Workbench.ProfileId == snapshot.ProfileId &&
             Navigation.Uri == snapshot.Url)
         {
@@ -687,18 +689,22 @@
     }
 
     private string GetValue(string name) => _values.GetValueOrDefault(name, string.Empty);
-    private Task ApplyTraceXCodesAsync((string Text, bool Append) import)
+    private async Task ApplyTraceXCodesAsync((string Text, bool Append) import)
     {
-        var value = import.Append && !string.IsNullOrWhiteSpace(GetValue("codes"))
-            ? GetValue("codes").TrimEnd() + "\n" + import.Text.Trim()
+        var existing = import.Append ? await ReadCodeEditorAsync() : "";
+        var value = !string.IsNullOrWhiteSpace(existing)
+            ? existing.TrimEnd() + "\n" + import.Text.Trim()
             : import.Text.Trim();
         if (Encoding.UTF8.GetByteCount(value) > 1_000_000)
             throw new InvalidDataException("Общий список слишком велик для поля. Используйте фоновое задание.");
         SetValue("codes", value);
-        return Task.CompletedTask;
+        return;
     }
+    private int _codeInputVersion;
+
     private void SetValue(string name, string? value)
     {
+        if (name == "codes") _codeInputVersion++;
         _values[name] = value ?? string.Empty;
         _fieldValidation = new([]);
         _validationError = null;
@@ -726,7 +732,8 @@
         try
         {
             await using var stream = e.File.OpenReadStream(long.MaxValue, _bulkPollCancellation.Token);
-            await BulkFiles.UploadAsync(profileId, e.File.Name, e.File.Size, stream, _bulkPollCancellation.Token);
+            var job = await BulkFiles.UploadAsync(profileId, e.File.Name, e.File.Size, stream, _bulkPollCancellation.Token);
+            await SessionJobs.RememberAsync(profileId, BackgroundJobKind.BulkCodes, job.Id);
             await ResetBulkJobsAsync();
         }
         catch (OperationCanceledException) when (_bulkPollCancellation.IsCancellationRequested) { }
@@ -737,11 +744,16 @@
         finally { _bulkUploading = false; }
     }
 
-    private async Task RefreshBulkJobsAsync()
+    private Task RefreshBulkJobsAsync() => RefreshBulkJobsAsync(activeOnly: false);
+
+    private async Task RefreshBulkJobsAsync(bool activeOnly, bool discover = false)
     {
+        if (!SessionJobs.IsReady) return;
         if (_bulkJobsLoading) return;
         var profileId = Workbench.ProfileId;
-        var version = _bulkJobsVersion;
+        var previousTotal = _bulkJobsTotal;
+        var previousHasMore = _bulkJobsCursor is not null;
+        var version = ++_bulkJobsVersion;
         IReadOnlyList<BulkCodeJob> jobs = [];
         if (!_bulkJobsInitialized || _bulkJobsProfileId != profileId)
         {
@@ -750,10 +762,9 @@
             _bulkJobs = [];
             _bulkJobsCursor = null;
             _bulkJobsTotal = null;
-            version = ++_bulkJobsVersion;
             if (profileId is { } id)
             {
-                var page = await BulkFiles.ListPageAsync(id, cancellationToken: _bulkPollCancellation.Token);
+                var page = await SessionBulkPageAsync(id);
                 if (version != _bulkJobsVersion || profileId != Workbench.ProfileId) return;
                 jobs = page.Items;
                 _bulkJobsCursor = page.NextCursor;
@@ -763,14 +774,31 @@
         }
         else if (profileId is { } id)
         {
-            var loadedCount = _bulkJobs.Count;
-            jobs = await BulkFiles.GetManyAsync(id, _bulkJobs.Select(x => x.Id).ToArray(), _bulkPollCancellation.Token);
+            var loaded = _bulkJobs;
+            var ids = loaded.Where(job => !activeOnly || job.State is "Queued" or "Running" or "PauseRequested" or "CancelRequested" or "Deleting")
+                .Select(job => job.Id).ToArray();
+            if (ids.Length == 0 && !discover) return;
+            var refreshed = ids.Length == 0 ? [] : await BulkFiles.GetManyAsync(id, ids, _bulkPollCancellation.Token);
+            var firstPage = discover ? await SessionBulkPageAsync(id) : null;
             if (version != _bulkJobsVersion || profileId != Workbench.ProfileId) return;
-            if (_bulkJobsTotal.HasValue) _bulkJobsTotal = Math.Max(0, _bulkJobsTotal.Value - (loadedCount - jobs.Count));
+            var requested = ids.ToHashSet();
+            var updates = refreshed.ToDictionary(job => job.Id);
+            jobs = loaded.Where(job => !requested.Contains(job.Id) || updates.ContainsKey(job.Id))
+                .Select(job => updates.GetValueOrDefault(job.Id, job)).ToArray();
+            if (firstPage is not null)
+            {
+                jobs = firstPage.Items.Concat(jobs).DistinctBy(job => job.Id).ToArray();
+                if (firstPage.TotalCount <= jobs.Count) _bulkJobsCursor = null;
+                else if (loaded.Count <= 100 || _bulkJobsCursor is null) _bulkJobsCursor = firstPage.NextCursor;
+                _bulkJobsTotal = firstPage.TotalCount;
+            }
+            else if (_bulkJobsTotal.HasValue)
+                _bulkJobsTotal = Math.Max(0, _bulkJobsTotal.Value - (loaded.Count - jobs.Count));
         }
         if (version != _bulkJobsVersion || profileId != Workbench.ProfileId) return;
+        var changed = !_bulkJobs.Select(job => (job.Id, job.State, job.UpdatedAt, job.NextBatchNumber, job.CodesCompleted))
+            .SequenceEqual(jobs.Select(job => (job.Id, job.State, job.UpdatedAt, job.NextBatchNumber, job.CodesCompleted)));
         _bulkJobs = jobs;
-        await InvokeAsync(StateHasChanged);
         if (_bulkCountsProfileId != profileId)
         {
             _bulkStatusCounts.Clear();
@@ -793,11 +821,13 @@
                 if (await BulkFiles.GetAsync(profileId!.Value, job.Id, _bulkPollCancellation.Token) is null) continue;
                 throw;
             }
-            if (profileId != Workbench.ProfileId) return;
+            if (version != _bulkJobsVersion || profileId != Workbench.ProfileId) return;
             _bulkStatusCounts[job.Id] = (job.CodesCompleted, counts);
+            changed = true;
         }
-        await InvokeAsync(StateHasChanged);
-        StartShipmentCheck();
+        if (changed || previousTotal != _bulkJobsTotal || previousHasMore != (_bulkJobsCursor is not null))
+            await InvokeAsync(StateHasChanged);
+        if (changed || discover) StartShipmentCheck();
     }
 
     private async Task ResetBulkJobsAsync()
@@ -818,7 +848,7 @@
         _bulkFileError = null;
         try
         {
-            var page = await BulkFiles.ListPageAsync(id, _bulkJobsCursor, _bulkPollCancellation.Token);
+            var page = await SessionBulkPageAsync(id, _bulkJobsCursor);
             if (version != _bulkJobsVersion || id != Workbench.ProfileId) return;
             _bulkJobs = _bulkJobs.Concat(page.Items).DistinctBy(x => x.Id).ToArray();
             _bulkJobsCursor = page.NextCursor;
@@ -834,15 +864,44 @@
         finally { if (version == _bulkJobsVersion) _bulkJobsLoading = false; }
     }
 
+    private DotNetObjectReference<ApiConsole>? _visibilityReceiver;
+    private int? _visibilitySubscription;
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!firstRender) return;
+        await SessionJobs.InitializeAsync();
+        await RefreshBulkJobsAsync();
+        StateHasChanged();
+        _visibilityReceiver = DotNetObjectReference.Create(this);
+        _visibilitySubscription = await JavaScript.InvokeAsync<int>("crptWorkbench.onVisible", _visibilityReceiver);
+    }
+
+    [JSInvokable]
+    public Task RefreshVisibleBulkJobs() => InvokeAsync(() =>
+        !_disposed && _selected?.Id == TrueApiBulkCodeInfoHandler.OperationId
+            ? RefreshBulkJobsAsync(activeOnly: false, discover: true)
+            : Task.CompletedTask);
+
+    private Task<RecordPage<BulkCodeJob>> SessionBulkPageAsync(Guid profile, RecordPageCursor? cursor = null) =>
+        SessionJobs.ListAsync(profile, BackgroundJobKind.BulkCodes, cursor,
+            (ids, ct) => BulkFiles.GetManyAsync(profile, ids, ct), x => x.Id, _bulkPollCancellation.Token,
+            RequestedBulkJob, x => x.Mode == IntegrationOptions.Value.Mode);
+
     private async Task PollBulkJobsAsync()
     {
         using var timer = new PeriodicTimer(TimeSpan.FromSeconds(3));
+        var ticks = 0;
         try
         {
             while (await timer.WaitForNextTickAsync(_bulkPollCancellation.Token))
             {
                 if (_selected?.Id != TrueApiBulkCodeInfoHandler.OperationId) continue;
-                try { await RefreshBulkJobsAsync(); }
+                try
+                {
+                    var discover = ++ticks % 10 == 0;
+                    await InvokeAsync(() => RefreshBulkJobsAsync(activeOnly: !discover, discover: discover));
+                }
                 catch (OperationCanceledException) when (_bulkPollCancellation.IsCancellationRequested) { break; }
                 catch (Exception exception) { Logger.LogWarning(exception, "Bulk job list refresh failed"); }
             }
@@ -953,6 +1012,41 @@
         await RefreshBulkJobsAsync();
         StateHasChanged();
     });
+
+    private async Task<string> ReadCodeEditorAsync()
+    {
+        var token = _bulkPollCancellation.Token;
+        await using var reference = await JavaScript.InvokeAsync<IJSStreamReference>("crptWorkbench.readText", token, "code-text-input");
+        await using var stream = await reference.OpenReadStreamAsync(long.MaxValue, token);
+        using var reader = new StreamReader(stream);
+        return await reader.ReadToEndAsync(token);
+    }
+
+    private async Task ExecuteFromEditorAsync()
+    {
+        if (_running || _bulkUploading) return;
+        if (_selected?.Id is TrueApiCodeInfoHandler.OperationId or TrueApiBulkCodeInfoHandler.OperationId)
+        {
+            var version = _executionVersion;
+            var operation = _selected;
+            var profile = Workbench.ProfileId;
+            _running = true;
+            try
+            {
+                var text = await ReadCodeEditorAsync();
+                if (_disposed || version != _executionVersion || operation != _selected || profile != Workbench.ProfileId) return;
+                _values["codes"] = text;
+            }
+            catch (OperationCanceledException) when (_disposed) { return; }
+            catch (JSException)
+            {
+                _validationError = "Не удалось прочитать поле кодов.";
+                return;
+            }
+            finally { if (version == _executionVersion) _running = false; }
+        }
+        await ExecuteAsync();
+    }
 
     private async Task ExecuteAsync()
     {
@@ -1084,7 +1178,7 @@
     private Task CopyResponseAsync() => JavaScript.InvokeVoidAsync("crptWorkbench.copyText", $"{_result?.ResponseHeaders}\n\n{_result?.ResponseBody}").AsTask();
     private static string SystemName(ApiSystem system) => system switch { ApiSystem.TrueApi => "True API", ApiSystem.NationalCatalog => "Национальный каталог", ApiSystem.Mercury => "Меркурий", ApiSystem.PermitDocuments => "Разрешительные документы", _ => "СУЗ" };
 
-    public ValueTask DisposeAsync()
+    public async ValueTask DisposeAsync()
     {
         StopShipmentCheck();
         _disposed = true;
@@ -1093,7 +1187,12 @@
         Workbench.ProfileChanged -= OnProfileChanged;
         _bulkPollCancellation.Cancel();
         _bulkPollCancellation.Dispose();
-        return ValueTask.CompletedTask;
+        if (_visibilitySubscription is { } subscription)
+        {
+            try { await JavaScript.InvokeVoidAsync("crptWorkbench.removeVisibilityListener", subscription); }
+            catch (JSDisconnectedException) { }
+        }
+        _visibilityReceiver?.Dispose();
     }
 
     private sealed record ResultField(string Label, string Value);

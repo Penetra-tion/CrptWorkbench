@@ -3,6 +3,7 @@
 @inject TraceXImportService Imports
 @inject ProfileService Profiles
 @inject BulkCodeFileService BulkFiles
+@inject SessionJobPages SessionJobs
 @inject WorkbenchContext Workbench
 
 <div class="tracex-sql-import">
@@ -218,6 +219,7 @@
                 await BulkFiles.DeleteAsync(result.ProfileId, job.Id, _lifetime.Token);
                 return;
             }
+            await SessionJobs.RememberAsync(result.ProfileId, BackgroundJobKind.BulkCodes, job.Id);
             await CloseAsync();
             await OnBulkPrepared.InvokeAsync();
         }

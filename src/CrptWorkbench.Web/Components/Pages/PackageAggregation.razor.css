@@ -10,12 +10,13 @@
 #package-text-input { width: 100%; box-sizing: border-box; }
 .package-message { margin-top: 1rem; }
 .package-compositions { display: grid; gap: .75rem; margin: 1rem 0; }
-.package-composition { border: 1px solid var(--line); border-radius: 8px; min-width: 0; }
-.package-composition summary { padding: .9rem 1rem; cursor: pointer; overflow-wrap: anywhere; }
-.package-composition summary span { color: var(--muted); margin-left: 1rem; white-space: nowrap; }
-.package-composition summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.package-composition .table-wrap { margin: 0 1rem 1rem; }
-.package-composition code { overflow-wrap: anywhere; }
+.package-compositions ::deep .package-composition { border: 1px solid var(--line); border-radius: 8px; min-width: 0; }
+.package-compositions ::deep .package-composition .disclosure-toggle { padding: .9rem 1rem; cursor: pointer; overflow-wrap: anywhere; }
+.package-compositions ::deep .package-composition .disclosure-toggle span { color: var(--muted); margin-left: 1rem; white-space: nowrap; }
+.package-compositions ::deep .package-composition .disclosure-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.package-compositions ::deep .package-composition .table-wrap { margin: 0 1rem 1rem; }
+.package-compositions ::deep .package-composition > .show-more-control { margin-inline: 1rem; margin-bottom: 1rem; }
+.package-compositions ::deep .package-composition code { overflow-wrap: anywhere; }
 .table-wrap { overflow-x: auto; margin: 1rem 0; }
 
 .package-page { display: grid; gap: var(--space-4); }

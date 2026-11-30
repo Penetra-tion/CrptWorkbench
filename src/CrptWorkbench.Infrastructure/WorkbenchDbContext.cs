@@ -114,6 +114,7 @@ public sealed class WorkbenchDbContext(DbContextOptions<WorkbenchDbContext> opti
             entity.Property(x => x.ProductGroup).HasMaxLength(32).IsRequired();
             entity.Property(x => x.Action).HasMaxLength(32).IsRequired();
             entity.Property(x => x.PackageCode).HasMaxLength(74).IsRequired();
+            entity.Property(x => x.PackageCount).HasDefaultValue(1);
             entity.Property(x => x.DocumentHash).HasMaxLength(64).IsRequired();
             entity.Property(x => x.State).HasMaxLength(32).IsRequired();
             entity.Property(x => x.DocumentId).HasMaxLength(256);

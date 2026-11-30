@@ -424,6 +424,22 @@ public sealed class AggregationTreeTests
         { Requests.Add(request); return execute(request, cancellationToken); }
     }
 
+    [Fact]
+    public async Task MissingSgtinInMemoryUsesCanonicalRootAndNoSyntheticAliasLink()
+    {
+        const string raw = "04600000000000ABCDEF";
+        const string canonical = "010460000000000021ABCDEF";
+        var client = new FakeClient((r, _) => Task.FromResult(Response(r, Codes(r).Select(c =>
+            c == canonical ? Item(c) : new CodeInfoItem(new CisInfo { RequestedCis = c, Cis = c }, "404", "Not found")))));
+        var tree = await Run(client, raw);
+        Assert.True(tree.Complete);
+        Assert.Equal(raw, tree.RequestedCode);
+        Assert.Equal(canonical, tree.RootCode);
+        Assert.Equal(canonical, Assert.Single(tree.Nodes).Code);
+        Assert.Empty(tree.Links);
+        Assert.Equal(new[] { canonical }, Assert.Single(tree.ExportPaths()));
+        Assert.Equal(2, client.Requests.Count);
+    }
     private sealed class ProgressRecorder : IProgress<ApiOperationProgress>
     {
         public ConcurrentQueue<ApiOperationProgress> Items { get; } = [];

@@ -198,36 +198,24 @@ public sealed class BulkCodeJobProcessor(
                 }
             };
             if (!await jobs.TryBeginBatchAsync(job.ProfileId, job.Id, job.Mode, batch.Number, cancellationToken)) return;
-            IntegrationExchange? exchange = null;
-            for (var attempt = 0; attempt < 3; attempt++)
+            var exchange = await CodeInfoLookup.ExecuteAsync(client, request, cancellationToken, retryInitialRateLimit: true);
+            if (exchange.StatusCode is 401 or 403)
             {
-                if (attempt > 0 && !await jobs.TryBeginBatchAsync(job.ProfileId, job.Id, job.Mode, batch.Number, cancellationToken)) return;
-                exchange = await client.ExecuteAsync(request, cancellationToken);
-                if (exchange.StatusCode is 401 or 403)
-                {
-                    await jobs.TransitionStateAsync(job.ProfileId, job.Id, job.Mode, ["Queued", "Running"],
-                        "PauseRequested", $"Сервис отклонил доступ (HTTP {exchange.StatusCode}). Проверьте авторизацию и продолжите задание.", cancellationToken);
-                    return; // Keep this batch resumable, without failed counters.
-                }
-                if (exchange.StatusCode != 429 || attempt == 2) break;
-                if (!await ApiReadRetry.WaitAsync(exchange.ResponseHeaders, attempt, cancellationToken, async token =>
-                    (await jobs.GetAsync(job.ProfileId, job.Id, token))?.State is "Queued" or "Running")) return;
+                await jobs.TransitionStateAsync(job.ProfileId, job.Id, job.Mode, ["Queued", "Running"],
+                    "PauseRequested", $"Сервис отклонил доступ (HTTP {exchange.StatusCode}). Проверьте авторизацию и продолжите задание.", cancellationToken);
+                return;
             }
             if (exchange is null || exchange.StatusCode is not (>= 200 and < 300) and not 404)
                 throw new InvalidDataException($"Ошибка HTTP {exchange?.StatusCode}.");
             var result = CodeInfoResults.Parse(exchange.ResponseBody);
-            var requested = codes.ToHashSet(StringComparer.Ordinal);
-            var received = result?.Items.Where(x => x.CisInfo?.RequestedCis is not null)
-                .Select(x => x.CisInfo!.RequestedCis!).ToHashSet(StringComparer.Ordinal);
-            if (result is null || result.Items.Count != codes.Length ||
-                received is null || !requested.SetEquals(received) ||
-                result.Items.Any(x => x.CisInfo?.RequestedCis is null))
-                throw new InvalidDataException("ЧЗ вернул неполный или некорректный ответ.");
+            var ordered = result is null ? null : CodeInfoLookup.OrderItems(codes, result);
+            if (ordered is null) throw new InvalidDataException("ЧЗ вернул неполный или некорректный ответ.");
+            result = new CodeInfoResults(ordered);
             var found = result.FoundCount;
             var entries = result.Items.Where(CodeInfoResults.IsFound)
                 .Where(x => x.CisInfo?.Status is { } status && status.Length <= 40 &&
                     status.All(c => char.IsAsciiLetterUpper(c) || c == '_'))
-                .Select(x => new BulkCodeEntry(x.CisInfo!.Status!, x.CisInfo.RequestedCis!, x.CisInfo.OwnerInn, OwnerKnown: true)).ToArray();
+                .Select(x => new BulkCodeEntry(x.CisInfo!.Status!, x.CisInfo.RequestedCis!, x.CisInfo.OwnerInn, OwnerKnown: true, OriginalCode: x.OriginalCode)).ToArray();
             fileOperation = true;
             await files.WriteOwnedFragmentAsync(job.Id, batch.Number, entries, found, result.ErrorCount, cancellationToken);
             fileOperation = false;

@@ -5,10 +5,12 @@
 @inject PackageDocumentTracker TransformationTracker
 @inject FavoriteProductGroupService FavoriteGroups
 @inject WorkbenchContext Workbench
+@inject SessionJobPages SessionJobs
 @inject IJSRuntime JavaScript
 @inject IOptions<CrptIntegrationOptions> IntegrationOptions
 
 <PageTitle>Трансформация упаковок — CRPT Workbench</PageTitle>
+<JobSessionNotice FromHistory="@(RequestedJob is not null)" />
 <a class="operations-back" href="/operations"><span aria-hidden="true">←</span><span>Все операции</span></a>
 <div class="page-heading"><div><span class="eyebrow">Операции</span><h1>Трансформация упаковок</h1></div></div>
 
@@ -40,11 +42,11 @@
     {
         <details class="mock-example" open><summary>Тестовые данные для Mock</summary><p class="muted">Выберите молочную продукцию и «Вложение».</p><pre>010460000000000021DEMO000000001 000000000000000001</pre></details>
     }
-    <FileTextInput ZoneId="package-file-drop" FileId="package-file-input" Disabled="@_busy" OnFileChange="ReadFileAsync">
-        <textarea id="package-text-input" rows="7" value="@_text" @oninput="TextChanged" disabled="@_busy" spellcheck="false" placeholder="Код вложения    Код упаковки"></textarea>
+    <FileTextInput ZoneId="package-file-drop" FileId="package-file-input" Disabled="@(_busy || _dropModule is null)" OnFileChange="ReadFileAsync">
+        <textarea id="package-text-input" rows="7" disabled="@(_busy || _dropModule is null)" spellcheck="false" placeholder="Код вложения    Код упаковки"></textarea>
     </FileTextInput>
     <TraceXSqlImport Columns="2" MaxBytes="1000000" Disabled="@_busy" OnApply="ApplyTraceXAsync" />
-    <div class="actions"><button type="button" class="button ghost" @onclick="Preview" disabled="@_busy">Проверить строки</button></div>
+    <div class="actions"><button type="button" class="button ghost" @onclick="PreviewFromEditorAsync" disabled="@_busy">Проверить строки</button></div>
     @if (_message is not null) { <p class="notice package-message @(_preview?.Errors.Count > 0 ? "error" : "")" role="status">@_message</p> }
 </section>
 
@@ -90,6 +92,11 @@
 </div>
 
 @code {
+    [SupplyParameterFromQuery(Name = "job")] public Guid? RequestedJob { get; set; }
+    protected override async Task OnParametersSetAsync()
+    {
+        if (SessionJobs.IsReady) await RefreshDocumentsAsync();
+    }
     private const string FavoriteGroupsOnlyStorageKey = "crpt-workbench-package-transformation-favorite-groups-only";
     private int _visibleRows = 100;
     private static readonly (string Code, string Name)[] Groups =
@@ -131,15 +138,60 @@
     protected override async Task OnAfterRenderAsync(bool firstRender)
     {
         if (!firstRender) return;
+        await SessionJobs.InitializeAsync();
         _favoriteGroupsOnly = await JavaScript.InvokeAsync<bool>("crptWorkbench.getLocalFlag", FavoriteGroupsOnlyStorageKey);
         _dropModule = await JavaScript.InvokeAsync<IJSObjectReference>("import", "./js/package-drop.js");
+        _textReceiver = DotNetObjectReference.Create(this);
+        await _dropModule.InvokeVoidAsync("attachText", "package-text-input", _textReceiver);
         await LoadFavoriteGroupsAsync();
         await LoadAsync();
         StateHasChanged();
         _ = RefreshWhileOpenAsync();
     }
     private void ProfileChanged(object? sender, Guid? id) => _ = InvokeAsync(async () => { _contextVersion++; ++_documentLoadVersion; _loadingDocuments = false; _documents = []; _documentCursor = null; _documentTotal = null; _preview = null; _visibleRows = 100; await LoadFavoriteGroupsAsync(); await LoadAsync(); if (!_disposed) StateHasChanged(); });
-    private void TextChanged(ChangeEventArgs e) { _text = e.Value?.ToString() ?? ""; _preview = null; _visibleRows = 100; _message = null; }
+    private DotNetObjectReference<PackageTransformation>? _textReceiver;
+
+    [JSInvokable]
+    public Task TextChanged() => InvokeAsync(() =>
+    {
+        if (_disposed || _busy || (_preview is null && _message is null)) return;
+        _preview = null;
+        _visibleRows = 100;
+        _message = null;
+        StateHasChanged();
+    });
+
+    private async Task<string> ReadEditorAsync()
+    {
+        var token = _refreshCancellation.Token;
+        if (await JavaScript.InvokeAsync<bool>("crptWorkbench.textIsEmpty", token, "package-text-input")) return string.Empty;
+        await using var reference = await JavaScript.InvokeAsync<IJSStreamReference>("crptWorkbench.readText", token, "package-text-input");
+        await using var stream = await reference.OpenReadStreamAsync(long.MaxValue, token);
+        using var reader = new StreamReader(stream);
+        return await reader.ReadToEndAsync(token);
+    }
+
+    private async Task PreviewFromEditorAsync()
+    {
+        if (_busy) return;
+        _busy = true;
+        var version = _contextVersion;
+        try
+        {
+            var text = await ReadEditorAsync();
+            if (_disposed || version != _contextVersion) return;
+            _text = text;
+            Preview();
+        }
+        catch (OperationCanceledException) when (_disposed) { }
+        catch (JSException)
+        {
+            if (_disposed || version != _contextVersion) return;
+            _preview = null;
+            _message = "Не удалось прочитать поле кодов.";
+        }
+        finally { _busy = false; }
+    }
     private void ChangeGroup(ChangeEventArgs e) => _group = e.Value?.ToString() ?? _group;
     private bool IsFavoriteGroup(string groupCode) => _favoriteGroupCodes.Contains(groupCode);
     private async Task SetFavoriteGroupsOnlyAsync(bool favoriteOnly)
@@ -191,29 +243,44 @@
         {
             await using var stream = e.File.OpenReadStream(1_000_000);
             using var reader = new StreamReader(stream, new UTF8Encoding(false, true));
-            _text = await reader.ReadToEndAsync();
+            _text = (await reader.ReadToEndAsync()).Replace("\r\n", "\n").Replace('\r', '\n');
+            if (_dropModule is not null) await _dropModule.InvokeVoidAsync("setText", "package-text-input", _text);
             Preview();
         }
         catch (Exception) { _message = "Не удалось прочитать TXT. Нужен файл UTF-8 размером до 1 МБ."; _preview = null; }
     }
-    private Task ApplyTraceXAsync((string Text, bool Append) import)
+    private async Task ApplyTraceXAsync((string Text, bool Append) import)
     {
-        var text = import.Append && !string.IsNullOrWhiteSpace(_text) ? _text.TrimEnd() + "\n" + import.Text : import.Text;
+        var version = _contextVersion;
+        var existing = import.Append ? await ReadEditorAsync() : "";
+        if (_disposed || version != _contextVersion) return;
+        var text = import.Append && !string.IsNullOrWhiteSpace(existing) ? existing.TrimEnd() + "\n" + import.Text : import.Text;
         if (Encoding.UTF8.GetByteCount(text) > 1_000_000)
             throw new InvalidDataException("Общий список слишком велик для трансформации упаковок.");
         _text = text;
         _preview = null; _visibleRows = 100; _message = "Строки из TraceX загружены. Проверьте их перед отправкой.";
-        return Task.CompletedTask;
+        if (_dropModule is not null) await _dropModule.InvokeVoidAsync("setText", "package-text-input", _text);
     }
     private void Preview() { _preview = PackageTransformationService.Parse(_text); _visibleRows = 100; _message = _preview.Errors.Count == 0 ? "Строки проверены. Можно отправлять документы." : "Исправьте ошибки в файле или поле ввода."; }
     private async Task SubmitAsync()
     {
-        if (_preview is null || _preview.Errors.Count > 0 || Workbench.ProfileId is not { } profileId) return;
+        if (_busy || _preview is null || _preview.Errors.Count > 0 || Workbench.ProfileId is not { } profileId) return;
         _busy = true;
         try
         {
             ++_documentLoadVersion; _loadingDocuments = false; _documents = []; _documentCursor = null; _documentTotal = null;
-            var sent = await Transformations.SubmitAsync(profileId, _group, _action, _preview.Rows);
+            var preview = _preview;
+            var version = _contextVersion;
+            var current = await ReadEditorAsync();
+            if (_disposed || version != _contextVersion || Workbench.ProfileId != profileId || !ReferenceEquals(preview, _preview)) return;
+            if (!string.Equals(current, _text, StringComparison.Ordinal))
+            {
+                _preview = null;
+                _message = "Список изменился. Проверьте строки перед отправкой.";
+                return;
+            }
+            var sent = await Transformations.SubmitAsync(profileId, _group, _action, preview.Rows);
+            await SessionJobs.RememberAsync(profileId, BackgroundJobKind.PackageTransformation, sent.Select(x => x.Id).ToArray());
             _message = $"Создано заданий: {sent.Count}. Статусы обновляются автоматически.";
             _preview = null;
             _documents = []; _documentCursor = null; _documentTotal = null;
@@ -250,7 +317,9 @@
             }
             else
             {
-                var page = await Transformations.ListPageAsync(id, append ? _documentCursor : null, _refreshCancellation.Token);
+                var page = await SessionJobs.ListAsync(id, BackgroundJobKind.PackageTransformation, append ? _documentCursor : null,
+                    (ids, ct) => Transformations.GetManyAsync(id, ids, ct), x => x.Id, _refreshCancellation.Token,
+                    RequestedJob, x => x.Mode == IntegrationOptions.Value.Mode);
                 if (!_disposed && context == _contextVersion && load == _documentLoadVersion)
                 {
                     _documents = append ? _documents.Concat(page.Items).DistinctBy(x => x.Id).ToArray() : page.Items;
@@ -295,6 +364,7 @@
         Workbench.ProfileChanged -= ProfileChanged;
         await _refreshCancellation.CancelAsync();
         _refreshCancellation.Dispose();
-        if (_dropModule is not null) { try { await _dropModule.DisposeAsync(); } catch (JSDisconnectedException) { } }
+        _textReceiver?.Dispose();
+        if (_dropModule is not null) { try { await _dropModule.InvokeVoidAsync("detachText", "package-text-input"); await _dropModule.DisposeAsync(); } catch (JSDisconnectedException) { } }
     }
 }

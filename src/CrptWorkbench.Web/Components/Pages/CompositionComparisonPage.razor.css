@@ -1,0 +1,27 @@
+.composition-root {
+    margin-block: .75rem;
+}
+
+.composition-toggle, .composition-paths, td {
+    overflow-wrap: anywhere;
+}
+
+.composition-toggle {
+    white-space: normal;
+    text-align: left;
+}
+
+.composition-paths {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr));
+    gap: .75rem;
+    margin-block: .75rem;
+}
+
+.composition-paths p {
+    margin-block: .25rem;
+}
+
+.composition-upload, .composition-upload ::deep input {
+    max-width: 100%;
+}
